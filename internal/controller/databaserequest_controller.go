@@ -365,7 +365,7 @@ func (r *DatabaseRequestReconciler) handleService(
 	// Note at the moment we only have one "primary" connection per database request
 	// Implementing additional users would require to extend the logic here
 	service := &v1.Service{}
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	if err := r.Get(ctx, types.NamespacedName{
 		Name:      serviceName,
 		Namespace: databaseRequest.Namespace,
@@ -402,10 +402,67 @@ func (r *DatabaseRequestReconciler) handleService(
 			if err := r.Update(ctx, service); err != nil {
 				return false, fmt.Errorf("failed to update service %s: %w", serviceName, err)
 			}
+			if _, err := r.handleReplicaServices(ctx, dbInfo, databaseRequest); err != nil {
+				return false, err
+			}
 			return true, nil
 		}
 	}
-	return false, nil
+	replicasChanged, err := r.handleReplicaServices(ctx, dbInfo, databaseRequest)
+	if err != nil {
+		return false, err
+	}
+	return replicasChanged, nil
+}
+
+// handleReplicaServices creates or updates one ExternalName service per read replica hostname
+// returns true if any service has been updated
+func (r *DatabaseRequestReconciler) handleReplicaServices(
+	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
+	changed := false
+	for index, replicaHostname := range dbInfo.replicaHostnames {
+		replicaName := replicaServiceNameFor(databaseRequest, index)
+		service := &v1.Service{}
+		if err := r.Get(ctx, types.NamespacedName{
+			Name:      replicaName,
+			Namespace: databaseRequest.Namespace,
+		}, service); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("failed to get service %s: %w", replicaName, err)
+			}
+			log.FromContext(ctx).Info("Creating read replica service", "service", replicaName)
+			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "CreateService", "Creating service", "Creating service")
+			service = &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      replicaName,
+					Namespace: databaseRequest.Namespace,
+					Labels: map[string]string{
+						"dbaas.lagoon.sh/service":     "true",
+						"dbaas.lagoon.sh/readreplica": "true",
+						"app.kubernetes.io/instance":  databaseRequest.Name,
+					},
+				},
+				Spec: v1.ServiceSpec{
+					Type:         v1.ServiceTypeExternalName,
+					ExternalName: replicaHostname,
+				},
+			}
+			if err := r.Create(ctx, service); err != nil {
+				return false, fmt.Errorf("failed to create service %s: %w", replicaName, err)
+			}
+			continue
+		}
+		if service.Spec.ExternalName != replicaHostname {
+			log.FromContext(ctx).Info("Updating read replica service", "service", replicaName, "hostname", replicaHostname)
+			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateService", "Updating service", "Updating service")
+			service.Spec.ExternalName = replicaHostname
+			if err := r.Update(ctx, service); err != nil {
+				return false, fmt.Errorf("failed to update service %s: %w", replicaName, err)
+			}
+			changed = true
+		}
+	}
+	return changed, nil
 }
 
 // handleSecret creates or updates the secret for the database request
@@ -413,7 +470,7 @@ func (r *DatabaseRequestReconciler) handleSecret(
 	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
 	// Note at the moment we only have one "primary" connection per database request
 	// Implementing additional users would require to extend the logic here
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	secret := &v1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{
 		Name:      databaseRequest.Name,
@@ -478,7 +535,7 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 			return r.handleError(ctx, databaseRequest, "invalid-database-type", ErrInvalidDatabaseType, false)
 		}
 	}
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	if err := r.Delete(ctx, &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      serviceName,
@@ -488,6 +545,15 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 		if !apierrors.IsNotFound(err) {
 			return r.handleError(ctx, databaseRequest, "delete-service", err, false)
 		}
+	}
+	if err := r.DeleteAllOf(ctx, &v1.Service{},
+		client.InNamespace(databaseRequest.Namespace),
+		client.MatchingLabels{
+			"dbaas.lagoon.sh/readreplica": "true",
+			"app.kubernetes.io/instance":  databaseRequest.Name,
+		},
+	); err != nil {
+		return r.handleError(ctx, databaseRequest, "delete-replica-services", err, false)
 	}
 	if err := r.Delete(ctx, &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -618,9 +684,11 @@ const (
 type dbInfo struct {
 	database string
 	hostName string
-	userName string
-	password string
-	port     int
+	// replicaHostnames are the read replica hostnames of the selected connection
+	replicaHostnames []string
+	userName         string
+	password         string
+	port             int
 }
 
 // getSecretData returns the secret data for the database
@@ -814,6 +882,7 @@ func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 	}
 	conn := rp.conn
 	dbType := databaseRequest.Spec.Type
+	replicaHostnames := rp.connection.ReplicaHostnames
 
 	switch operation {
 	case create:
@@ -890,6 +959,7 @@ func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 			}
 		}
 		databaseInfo.fill(creds, conn)
+		databaseInfo.replicaHostnames = replicaHostnames
 		return nil
 	default:
 		return fmt.Errorf("%s db operation %s failed due to invalid operation", dbType, operation)
@@ -1129,4 +1199,32 @@ func (r *DatabaseRequestReconciler) unlock(key string) {
 	if mu, ok := r.Locks.Load(key); ok {
 		mu.(*sync.Mutex).Unlock()
 	} // the not ok case should never happen...
+}
+
+// maxServiceNameLength is the maximum length of a service name (RFC 1035 DNS label).
+const maxServiceNameLength = 63
+
+// buildServiceName joins base and tail, shortening base so the result fits in a DNS label.
+// The tail (index and UID) is always preserved so names stay unique.
+func buildServiceName(base, tail string) string {
+	if maxBase := maxServiceNameLength - len(tail); len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	base = strings.TrimRight(base, "-.")
+	return base + tail
+}
+
+// serviceNameFor returns the service name for a database request, suffixed with
+// the request's UID so that names are unique and stable across reconciles.
+func serviceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest) string {
+	return buildServiceName(databaseRequest.Spec.Name, "-"+string(databaseRequest.UID))
+}
+
+// replicaServiceNameFor returns the service name for the read replica at the given index.
+func replicaServiceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest, index int) string {
+	tail := "-" + string(databaseRequest.UID)
+	if index > 0 {
+		tail = fmt.Sprintf("-%d%s", index, tail)
+	}
+	return buildServiceName("readreplica-"+databaseRequest.Spec.Name, tail)
 }
