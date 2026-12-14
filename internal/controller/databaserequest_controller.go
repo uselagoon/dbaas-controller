@@ -565,7 +565,8 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 			return r.handleError(ctx, databaseRequest, "delete-service", err, false)
 		}
 	}
-	if err := r.DeleteAllOf(ctx, &v1.Service{},
+	replicaServices := &v1.ServiceList{}
+	if err := r.List(ctx, replicaServices,
 		client.InNamespace(databaseRequest.Namespace),
 		client.MatchingLabels{
 			"dbaas.lagoon.sh/readreplica": "true",
@@ -573,6 +574,11 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 		},
 	); err != nil {
 		return r.handleError(ctx, databaseRequest, "delete-replica-services", err, false)
+	}
+	for index := range replicaServices.Items {
+		if err := r.Delete(ctx, &replicaServices.Items[index]); err != nil && !apierrors.IsNotFound(err) {
+			return r.handleError(ctx, databaseRequest, "delete-replica-services", err, false)
+		}
 	}
 	if err := r.Delete(ctx, &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
