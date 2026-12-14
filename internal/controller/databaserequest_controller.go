@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,7 @@ const (
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/finalizers,verbs=update
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=relationaldatabaseproviders,verbs=get;list;watch
+//+kubebuilder:rbac:groups=crd.lagoon.sh,resources=mongodbproviders,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 
@@ -730,7 +732,11 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 		// re-reconcile requests when their provider changes, e.g. new read replica hostnames
 		Watches(
 			&crdv1alpha1.RelationalDatabaseProvider{},
-			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider),
+			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider(mysqlType, postgresType)),
+		).
+		Watches(
+			&crdv1alpha1.MongoDBProvider{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider(mongodbType)),
 		).
 		// do only reconcile on spec changes
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
@@ -741,24 +747,27 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 		Complete(r)
 }
 
-// requestsForProvider returns reconcile requests for all database requests using the given provider
-func (r *DatabaseRequestReconciler) requestsForProvider(ctx context.Context, obj client.Object) []reconcile.Request {
-	requests := &crdv1alpha1.DatabaseRequestList{}
-	if err := r.List(ctx, requests); err != nil {
-		log.FromContext(ctx).Error(err, "failed to list database requests for provider", "provider", obj.GetName())
-		return nil
-	}
-	var result []reconcile.Request
-	for _, request := range requests.Items {
-		ref := request.Spec.DatabaseConnectionReference
-		if ref == nil || ref.DatabaseObjectReference.Name != obj.GetName() {
-			continue
+// requestsForProvider returns a mapper that enqueues all database requests of the given types
+// that use the changed provider
+func (r *DatabaseRequestReconciler) requestsForProvider(dbTypes ...string) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		requests := &crdv1alpha1.DatabaseRequestList{}
+		if err := r.List(ctx, requests); err != nil {
+			log.FromContext(ctx).Error(err, "failed to list database requests for provider", "provider", obj.GetName())
+			return nil
 		}
-		result = append(result, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: request.Name, Namespace: request.Namespace},
-		})
+		var result []reconcile.Request
+		for _, request := range requests.Items {
+			ref := request.Spec.DatabaseConnectionReference
+			if ref == nil || ref.DatabaseObjectReference.Name != obj.GetName() || !slices.Contains(dbTypes, request.Spec.Type) {
+				continue
+			}
+			result = append(result, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: request.Name, Namespace: request.Namespace},
+			})
+		}
+		return result
 	}
-	return result
 }
 
 const (
