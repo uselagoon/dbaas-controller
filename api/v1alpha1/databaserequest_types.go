@@ -126,6 +126,12 @@ type DatabaseRequestStatus struct {
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
+//+kubebuilder:printcolumn:name="Name",type=string,JSONPath=`.spec.name`
+//+kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.spec.type`
+//+kubebuilder:printcolumn:name="Selector",type=string,JSONPath=`.spec.selector`
+//+kubebuilder:printcolumn:name="Provider",type=string,JSONPath=`.spec.databaseConnectionReference.databaseObjectReference.name`
+//+kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+//+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // DatabaseRequest is the Schema for the databaserequests API
 type DatabaseRequest struct {

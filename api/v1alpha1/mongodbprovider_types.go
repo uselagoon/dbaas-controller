@@ -111,6 +111,11 @@ type MongoDBProviderStatus struct {
 
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
+//+kubebuilder:printcolumn:name="Selector",type=string,JSONPath=`.spec.selector`
+//+kubebuilder:printcolumn:name="Hostname",type=string,JSONPath=`.spec.connections[*].hostname`
+//+kubebuilder:printcolumn:name="Port",type=string,JSONPath=`.spec.connections[*].port`
+//+kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+//+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // MongoDBProvider is the Schema for the mongodbproviders API
 type MongoDBProvider struct {
