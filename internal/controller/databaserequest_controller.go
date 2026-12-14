@@ -396,12 +396,7 @@ func (r *DatabaseRequestReconciler) handleService(
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      serviceName,
 					Namespace: databaseRequest.Namespace,
-					Labels: map[string]string{
-						"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
-						"app.kubernetes.io/instance": databaseRequest.Name,
-						"lagoon.sh/service":          serviceName,
-						"lagoon.sh/managed-by":       "dbaas-controller",
-					},
+					Labels:    primaryServiceLabels(databaseRequest),
 				},
 				Spec: v1.ServiceSpec{
 					Type:         v1.ServiceTypeExternalName,
@@ -415,8 +410,10 @@ func (r *DatabaseRequestReconciler) handleService(
 			return false, fmt.Errorf("failed to get service %s: %w", serviceName, err)
 		}
 	} else {
-		// update the service if the hostname has changed
-		if service.Spec.ExternalName != dbInfo.hostName {
+		// update the service if the hostname or labels have changed
+		hostnameChanged := service.Spec.ExternalName != dbInfo.hostName
+		labelsChanged := mergeLabels(service, primaryServiceLabels(databaseRequest))
+		if hostnameChanged || labelsChanged {
 			log.FromContext(ctx).Info("Updating service", "service", service.Name, "hostname", dbInfo.hostName)
 			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateService", "Updating service", "Updating service")
 			service.Spec.ExternalName = dbInfo.hostName
@@ -457,13 +454,7 @@ func (r *DatabaseRequestReconciler) handleReplicaServices(
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      replicaName,
 					Namespace: databaseRequest.Namespace,
-					Labels: map[string]string{
-						"dbaas.lagoon.sh/service":     "true",
-						"dbaas.lagoon.sh/readreplica": "true",
-						"app.kubernetes.io/instance":  databaseRequest.Name,
-						"lagoon.sh/service":           serviceNameFor(databaseRequest),
-						"lagoon.sh/managed-by":        "dbaas-controller",
-					},
+					Labels:    replicaServiceLabels(databaseRequest),
 				},
 				Spec: v1.ServiceSpec{
 					Type:         v1.ServiceTypeExternalName,
@@ -475,7 +466,8 @@ func (r *DatabaseRequestReconciler) handleReplicaServices(
 			}
 			continue
 		}
-		if service.Spec.ExternalName != replicaHostname {
+		labelsChanged := mergeLabels(service, replicaServiceLabels(databaseRequest))
+		if service.Spec.ExternalName != replicaHostname || labelsChanged {
 			log.FromContext(ctx).Info("Updating read replica service", "service", replicaName, "hostname", replicaHostname)
 			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateService", "Updating service", "Updating service")
 			service.Spec.ExternalName = replicaHostname
@@ -1256,4 +1248,37 @@ func replicaServiceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest, index i
 		tail = fmt.Sprintf("-%d%s", index, tail)
 	}
 	return buildServiceName("readreplica-"+databaseRequest.Spec.Name, tail)
+}
+
+// primaryServiceLabels returns the labels expected on the primary service.
+func primaryServiceLabels(databaseRequest *crdv1alpha1.DatabaseRequest) map[string]string {
+	return map[string]string{
+		"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
+		"app.kubernetes.io/instance": databaseRequest.Name,
+		"lagoon.sh/service":          serviceNameFor(databaseRequest),
+		"lagoon.sh/managed-by":       "dbaas-controller",
+	}
+}
+
+// replicaServiceLabels returns the labels expected on read replica services.
+func replicaServiceLabels(databaseRequest *crdv1alpha1.DatabaseRequest) map[string]string {
+	labels := primaryServiceLabels(databaseRequest)
+	labels["dbaas.lagoon.sh/readreplica"] = "true"
+	return labels
+}
+
+// mergeLabels sets the expected labels on the service, keeping any other existing labels.
+// returns true if the service labels were changed
+func mergeLabels(service *v1.Service, expected map[string]string) bool {
+	changed := false
+	if service.Labels == nil {
+		service.Labels = make(map[string]string, len(expected))
+	}
+	for key, value := range expected {
+		if service.Labels[key] != value {
+			service.Labels[key] = value
+			changed = true
+		}
+	}
+	return changed
 }
