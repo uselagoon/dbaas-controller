@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/uselagoon/dbaas-controller/api/v1alpha1"
@@ -128,9 +129,12 @@ var _ = Describe("RelationalDatabaseProvider Controller", func() {
 			// check status of the resource
 			err = k8sClient.Get(ctx, typeNamespacedName, relationaldatabaseprovider)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(len(relationaldatabaseprovider.Status.Conditions)).To(Equal(1))
-			Expect(relationaldatabaseprovider.Status.Conditions[0].Status).To(Equal(metav1.ConditionTrue))
-			Expect(relationaldatabaseprovider.Status.Conditions[0].Type).To(Equal("Ready"))
+			Expect(len(relationaldatabaseprovider.Status.Conditions)).To(Equal(2))
+			for _, conditionType := range []string{"Ready", "ConnectionsHealthy"} {
+				condition := meta.FindStatusCondition(relationaldatabaseprovider.Status.Conditions, conditionType)
+				Expect(condition).NotTo(BeNil())
+				Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+			}
 		})
 	})
 })
