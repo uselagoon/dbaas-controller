@@ -1255,7 +1255,7 @@ func primaryServiceLabels(databaseRequest *crdv1alpha1.DatabaseRequest) map[stri
 	return map[string]string{
 		"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
 		"app.kubernetes.io/instance": databaseRequest.Name,
-		"lagoon.sh/service":          serviceNameFor(databaseRequest),
+		"lagoon.sh/service":          databaseRequest.Spec.Name,
 		"lagoon.sh/managed-by":       "dbaas-controller",
 	}
 }
