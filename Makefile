@@ -14,9 +14,12 @@ endif
 KIND_CLUSTER ?= dbaas-controller
 KIND_NETWORK ?= dbaas-controller
 
-KIND_VERSION = v0.27.0
-KUBECTL_VERSION := v1.32.3
-HELM_VERSION := v3.16.1
+# renovate: datasource=github-releases depName=kubernetes-sigs/kind
+KIND_VERSION = v0.33.0
+# renovate: datasource=docker depName=kindest/node
+KINDEST_NODE_VERSION = v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+KUBECTL_VERSION := $(firstword $(subst @, ,$(KINDEST_NODE_VERSION)))
+HELM_VERSION := v4.3.3
 GOJQ_VERSION = v0.12.16
 KUSTOMIZE_VERSION := v5.4.3
 
@@ -32,6 +35,8 @@ ARCH := $(shell uname | tr '[:upper:]' '[:lower:]')
 local-dev/kind:
 ifeq ($(KIND_VERSION), $(shell kind version 2>/dev/null | sed -nE 's/kind (v[0-9.]+).*/\1/p'))
 	$(info linking local kind version $(KIND_VERSION))
+	mkdir -p local-dev
+	ln -sf $(shell command -v kind) ./local-dev/kind
 	$(eval KIND = $(realpath $(shell command -v kind)))
 else
 ifneq ($(KIND_VERSION), $(shell ./local-dev/kind version 2>/dev/null | sed -nE 's/kind (v[0-9.]+).*/\1/p'))
@@ -60,11 +65,13 @@ endif
 
 .PHONY: local-dev/helm
 local-dev/helm:
-ifeq ($(HELM_VERSION), $(shell helm version --short --client 2>/dev/null | sed -nE 's/(v[0-9.]+).*/\1/p'))
+ifeq ($(HELM_VERSION), $(shell helm version --short 2>/dev/null | sed -nE 's/(v[0-9.]+).*/\1/p'))
 	$(info linking local helm version $(HELM_VERSION))
+	mkdir -p local-dev
+	ln -sf $(shell command -v helm) ./local-dev/helm
 	$(eval HELM = $(realpath $(shell command -v helm)))
 else
-ifneq ($(HELM_VERSION), $(shell ./local-dev/helm version --short --client 2>/dev/null | sed -nE 's/(v[0-9.]+).*/\1/p'))
+ifneq ($(HELM_VERSION), $(shell ./local-dev/helm version --short 2>/dev/null | sed -nE 's/(v[0-9.]+).*/\1/p'))
 	$(info downloading helm version $(HELM_VERSION) for $(ARCH))
 	mkdir -p local-dev
 	rm local-dev/helm || true
@@ -99,6 +106,8 @@ endif
 local-dev/kubectl:
 ifeq ($(KUBECTL_VERSION), $(shell kubectl version --client 2>/dev/null | grep Client | sed -E 's/Client Version: (v[0-9.]+).*/\1/'))
 	$(info linking local kubectl version $(KUBECTL_VERSION))
+	mkdir -p local-dev
+	ln -sf $(shell command -v kubectl) ./local-dev/kubectl
 	$(eval KUBECTL = $(realpath $(shell command -v kubectl)))
 else
 ifneq ($(KUBECTL_VERSION), $(shell ./local-dev/kubectl version --client 2>/dev/null | grep Client | sed -E 's/Client Version: (v[0-9.]+).*/\1/'))
@@ -179,7 +188,7 @@ create-kind-cluster: local-dev/tools helm/repos
 		&& LAGOON_KIND_CIDR_BLOCK=$$(docker network inspect $(KIND_NETWORK) | $(JQ) '. [0].IPAM.Config[0].Subnet' | tr -d '"') \
 		&& export KIND_NODE_IP=$$(echo $${LAGOON_KIND_CIDR_BLOCK%???} | awk -F'.' '{print $$1,$$2,$$3,240}' OFS='.') \
 		&& export KIND_EXPERIMENTAL_DOCKER_NETWORK=$(KIND_NETWORK) \
- 		&& $(KIND) create cluster --wait=60s --name=$(KIND_CLUSTER) --config=test-resources/test-suite.kind-config.yaml
+ 		&& $(KIND) create cluster --image=kindest/node:$(KINDEST_NODE_VERSION) --wait=60s --name=$(KIND_CLUSTER) --config=test-resources/test-suite.kind-config.yaml
 
 # Create a kind cluster locally and run the test e2e test suite against it
 .PHONY: kind/test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up locally
@@ -188,7 +197,7 @@ kind/test-e2e: create-kind-cluster kind/re-test-e2e
 .PHONY: local-kind/test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up locally
 kind/re-test-e2e:
 	export KIND_PATH=$(KIND) && \
-	export KUBECTL_PATH=$(KUBECTL) && \
+	export KUBECTL_PATH=$(if $(KUBECTL),$(KUBECTL),kubectl) && \
 	export KIND_CLUSTER=$(KIND_CLUSTER) && \
 	LAGOON_KIND_CIDR_BLOCK=$$(docker network inspect $(KIND_NETWORK) | $(JQ) '. [0].IPAM.Config[0].Subnet' | tr -d '"') && \
 	export KIND_NODE_IP=$$(echo $${LAGOON_KIND_CIDR_BLOCK%???} | awk -F'.' '{print $$1,$$2,$$3,240}' OFS='.') && \
@@ -202,6 +211,7 @@ kind/clean:
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up inside github action.
 test-e2e:
+	export KUBECTL_PATH=$(if $(KUBECTL),$(KUBECTL),kubectl) && \
 	go test ./test/e2e/ -v -ginkgo.v
 
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
