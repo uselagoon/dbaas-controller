@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -154,8 +155,16 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if databaseRequest.Spec.Seed != nil {
 		seedInfo, err := r.handleSeed(ctx, databaseRequest)
 		if err != nil {
+			if apierrors.IsNotFound(err) &&
+				time.Since(databaseRequest.CreationTimestamp.Time) < seedSecretWaitTimeout {
+				logger.Info("Seed secret not found yet, waiting", "seed", databaseRequest.Spec.Seed.Name)
+				return ctrl.Result{RequeueAfter: seedSecretWaitInterval}, nil
+			}
 			if errIsInvalidCredentials(err) || errIsDatabaseDoesNotExist(err) {
-				return r.handleError(ctx, databaseRequest, "invalid-seed", err, true)
+				if _, handleErr := r.handleError(ctx, databaseRequest, "invalid-seed", err, true); handleErr != nil {
+					return ctrl.Result{}, handleErr
+				}
+				return ctrl.Result{RequeueAfter: seedRetryInterval}, nil
 			}
 			return r.handleError(ctx, databaseRequest, "handle-seed", err, false)
 		}
@@ -274,7 +283,7 @@ func (r *DatabaseRequestReconciler) handleError(
 	promDatabaseRequestReconcileErrorCounter.With(
 		promLabels(databaseRequest, promErr)).Inc()
 	promDatabaseRequestReconcileStatus.With(promLabels(databaseRequest, "")).Set(0)
-	r.Recorder.Eventf(databaseRequest, databaseRequest, v1.EventTypeWarning, "ReconcileError", err.Error(), err.Error())
+	r.Recorder.Eventf(databaseRequest, databaseRequest, v1.EventTypeWarning, "ReconcileError", "Reconcile", "%s", err.Error())
 
 	// set status condition to false
 	meta.SetStatusCondition(&databaseRequest.Status.Conditions, metav1.Condition{
@@ -306,6 +315,16 @@ func (r *DatabaseRequestReconciler) handleError(
 	return ctrl.Result{}, err
 
 }
+
+const (
+	// seedSecretWaitInterval is how often to check for a seed secret that does not exist yet
+	seedSecretWaitInterval = 3 * time.Second
+	// seedSecretWaitTimeout is how long after creation a missing seed secret is tolerated
+	seedSecretWaitTimeout = 2 * time.Minute
+)
+
+// seedRetryInterval is how long to wait before retrying a seed that failed validation
+const seedRetryInterval = time.Minute
 
 func errIsInvalidCredentials(err error) bool {
 	return strings.Contains(err.Error(), "invalid credentials")
