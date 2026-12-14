@@ -399,6 +399,8 @@ func (r *DatabaseRequestReconciler) handleService(
 					Labels: map[string]string{
 						"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
 						"app.kubernetes.io/instance": databaseRequest.Name,
+						"lagoon.sh/service":          serviceName,
+						"lagoon.sh/managed-by":       "dbaas-controller",
 					},
 				},
 				Spec: v1.ServiceSpec{
@@ -459,6 +461,8 @@ func (r *DatabaseRequestReconciler) handleReplicaServices(
 						"dbaas.lagoon.sh/service":     "true",
 						"dbaas.lagoon.sh/readreplica": "true",
 						"app.kubernetes.io/instance":  databaseRequest.Name,
+						"lagoon.sh/service":           serviceNameFor(databaseRequest),
+						"lagoon.sh/managed-by":        "dbaas-controller",
 					},
 				},
 				Spec: v1.ServiceSpec{
