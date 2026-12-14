@@ -480,7 +480,45 @@ func (r *DatabaseRequestReconciler) handleReplicaServices(
 			changed = true
 		}
 	}
-	return changed, nil
+	pruned, err := r.pruneReplicaServices(ctx, dbInfo, databaseRequest)
+	if err != nil {
+		return false, err
+	}
+	return changed || pruned, nil
+}
+
+// pruneReplicaServices deletes read replica services that no longer match a replica hostname
+// returns true if any service has been deleted
+func (r *DatabaseRequestReconciler) pruneReplicaServices(
+	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
+	wanted := make(map[string]struct{}, len(dbInfo.replicaHostnames))
+	for _, name := range replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames)) {
+		wanted[name] = struct{}{}
+	}
+	existing := &v1.ServiceList{}
+	if err := r.List(ctx, existing,
+		client.InNamespace(databaseRequest.Namespace),
+		client.MatchingLabels{
+			"dbaas.lagoon.sh/readreplica": "true",
+			"app.kubernetes.io/instance":  databaseRequest.Name,
+		},
+	); err != nil {
+		return false, fmt.Errorf("failed to list read replica services: %w", err)
+	}
+	deleted := false
+	for index := range existing.Items {
+		service := &existing.Items[index]
+		if _, ok := wanted[service.Name]; ok {
+			continue
+		}
+		log.FromContext(ctx).Info("Deleting stale read replica service", "service", service.Name)
+		r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "DeleteService", "Deleting service", "Deleting stale read replica service")
+		if err := r.Delete(ctx, service); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("failed to delete service %s: %w", service.Name, err)
+		}
+		deleted = true
+	}
+	return deleted, nil
 }
 
 // handleSecret creates or updates the secret for the database request
