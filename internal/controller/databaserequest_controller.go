@@ -503,7 +503,7 @@ func (r *DatabaseRequestReconciler) handleSecret(
 						"app.kubernetes.io/instance": databaseRequest.Name,
 					},
 				},
-				Data: dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName),
+				Data: dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames))),
 			}
 			if err := r.Create(ctx, secret); err != nil {
 				return false, fmt.Errorf("failed to create secret %s: %w", databaseRequest.Name, err)
@@ -512,11 +512,11 @@ func (r *DatabaseRequestReconciler) handleSecret(
 			return false, fmt.Errorf("failed to get secret %s: %w", databaseRequest.Name, err)
 		}
 	} else {
-		diff := cmp.Diff(secret.Data, dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName))
+		diff := cmp.Diff(secret.Data, dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames))))
 		if diff != "" {
 			log.FromContext(ctx).Info("Updating secret due to diff")
 			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateSecret", "Updating secret", "Updating secret")
-			secret.Data = dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName)
+			secret.Data = dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames)))
 			if err := r.Update(ctx, secret); err != nil {
 				return false, fmt.Errorf("failed to update secret %s, %w", databaseRequest.Name, err)
 			}
@@ -713,15 +713,19 @@ type dbInfo struct {
 }
 
 // getSecretData returns the secret data for the database
-func (m *dbInfo) getSecretData(name, serviceName string) map[string][]byte {
+func (m *dbInfo) getSecretData(name, serviceName string, replicaServices []string) map[string][]byte {
 	name = secretKeyPrefix(name)
-	return map[string][]byte{
+	data := map[string][]byte{
 		fmt.Sprintf("%s_USERNAME", strings.ToUpper(name)): []byte(m.userName),
 		fmt.Sprintf("%s_PASSWORD", strings.ToUpper(name)): []byte(m.password),
 		fmt.Sprintf("%s_DATABASE", strings.ToUpper(name)): []byte(m.database),
 		fmt.Sprintf("%s_HOST", strings.ToUpper(name)):     []byte(serviceName),
 		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     fmt.Appendf(nil, "%d", m.port),
 	}
+	if len(replicaServices) > 0 {
+		data[fmt.Sprintf("%s_READREPLICA_HOSTS", name)] = []byte(strings.Join(replicaServices, ","))
+	}
+	return data
 }
 
 // secretKeyPrefix returns the prefix of the keys in the secret of a database request
@@ -1248,6 +1252,15 @@ func replicaServiceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest, index i
 		tail = fmt.Sprintf("-%d%s", index, tail)
 	}
 	return buildServiceName("readreplica-"+databaseRequest.Spec.Name, tail)
+}
+
+// replicaServiceNames returns the read replica service names for the given number of replicas.
+func replicaServiceNames(databaseRequest *crdv1alpha1.DatabaseRequest, count int) []string {
+	names := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		names = append(names, replicaServiceNameFor(databaseRequest, index))
+	}
+	return names
 }
 
 // primaryServiceLabels returns the labels expected on the primary service.
