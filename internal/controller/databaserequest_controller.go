@@ -36,9 +36,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -103,6 +105,7 @@ const (
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/finalizers,verbs=update
+//+kubebuilder:rbac:groups=crd.lagoon.sh,resources=relationaldatabaseproviders,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 
@@ -686,6 +689,11 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 	r.Recorder = mgr.GetEventRecorder("DatabaseRequestReconciler")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&crdv1alpha1.DatabaseRequest{}).
+		// re-reconcile requests when their provider changes, e.g. new read replica hostnames
+		Watches(
+			&crdv1alpha1.RelationalDatabaseProvider{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider),
+		).
 		// do only reconcile on spec changes
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
 		// allow running in parallel
@@ -693,6 +701,26 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}).
 		Complete(r)
+}
+
+// requestsForProvider returns reconcile requests for all database requests using the given provider
+func (r *DatabaseRequestReconciler) requestsForProvider(ctx context.Context, obj client.Object) []reconcile.Request {
+	requests := &crdv1alpha1.DatabaseRequestList{}
+	if err := r.List(ctx, requests); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list database requests for provider", "provider", obj.GetName())
+		return nil
+	}
+	var result []reconcile.Request
+	for _, request := range requests.Items {
+		ref := request.Spec.DatabaseConnectionReference
+		if ref == nil || ref.DatabaseObjectReference.Name != obj.GetName() {
+			continue
+		}
+		result = append(result, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: request.Name, Namespace: request.Namespace},
+		})
+	}
+	return result
 }
 
 const (
