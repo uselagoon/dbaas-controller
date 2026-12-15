@@ -631,7 +631,7 @@ func (m *dbInfo) getSecretData(name, serviceName string) map[string][]byte {
 		fmt.Sprintf("%s_PASSWORD", strings.ToUpper(name)): []byte(m.password),
 		fmt.Sprintf("%s_DATABASE", strings.ToUpper(name)): []byte(m.database),
 		fmt.Sprintf("%s_HOST", strings.ToUpper(name)):     []byte(serviceName),
-		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     []byte(fmt.Sprintf("%d", m.port)),
+		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     fmt.Appendf(nil, "%d", m.port),
 	}
 }
 
