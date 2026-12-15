@@ -150,6 +150,7 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	var dbInfo *dbInfo
+	var seedToDelete *v1.SecretReference
 	if databaseRequest.Spec.Seed != nil {
 		seedInfo, err := r.handleSeed(ctx, databaseRequest)
 		if err != nil {
@@ -160,15 +161,17 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		// now let's update the database request with the connection reference
 		databaseRequest.Spec.DatabaseConnectionReference = seedInfo.databaseProviderRef
-		databaseRequest.Status.ObservedDatabaseConnectionReference = databaseRequest.Spec.DatabaseConnectionReference
+		seedToDelete = databaseRequest.Spec.Seed
 		databaseRequest.Spec.Seed = nil
 		dbInfo = seedInfo.dbInfo
 		logger.Info("Seed database setup complete")
 	} else {
 		if databaseRequest.Spec.DatabaseConnectionReference == nil {
-			if err := r.createDatabase(ctx, databaseRequest); err != nil {
+			createdInfo, err := r.createDatabase(ctx, databaseRequest)
+			if err != nil {
 				return r.handleError(ctx, databaseRequest, "create-database", err, false)
 			}
+			dbInfo = createdInfo
 			if databaseRequest.Spec.DatabaseConnectionReference == nil {
 				return r.handleError(
 					ctx, databaseRequest, "missing-connection-reference", errors.New("missing database connection reference"), false)
@@ -188,13 +191,15 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// check if the database request is already created and the secret and service exist
 		switch databaseRequest.Spec.Type {
 		case mysqlType, postgresType:
-			logger.Info("Get relational database info")
-			// get the database info
-			var err error
-			dbInfo, err = r.relDBInfo(ctx, databaseRequest)
-			if err != nil {
-				return r.handleError(
-					ctx, databaseRequest, fmt.Sprintf("get-%s-database-info", databaseRequest.Spec.Type), err, false)
+			// a freshly created database already carries its credentials
+			if dbInfo == nil {
+				logger.Info("Get relational database info")
+				var err error
+				dbInfo, err = r.relDBInfo(ctx, databaseRequest)
+				if err != nil {
+					return r.handleError(
+						ctx, databaseRequest, fmt.Sprintf("get-%s-database-info", databaseRequest.Spec.Type), err, false)
+				}
 			}
 		case mongodbType:
 			logger.Info("Get mongodb database info")
@@ -220,6 +225,11 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		promDatabaseRequestReconcileErrorCounter.With(
 			promLabels(databaseRequest, "cr-update")).Inc()
 		return ctrl.Result{}, err
+	}
+	if seedToDelete != nil {
+		if err := r.deleteSeedSecret(ctx, seedToDelete); err != nil {
+			return r.handleError(ctx, databaseRequest, "delete-seed", err, false)
+		}
 	}
 
 	// clear the error condition if set
@@ -305,6 +315,9 @@ func errIsDatabaseDoesNotExist(err error) bool {
 	return strings.Contains(err.Error(), "database does not exist")
 }
 
+// handleSeed validates the seed secret, finds the matching provider connection and records the seeded database
+// in the status. The credentials only move into the secret of the database request when the request is
+// reconciled further, and the seed secret is deleted last, so a failure at any point can be retried.
 func (r *DatabaseRequestReconciler) handleSeed(
 	ctx context.Context,
 	databaseRequest *crdv1alpha1.DatabaseRequest,
@@ -322,33 +335,27 @@ func (r *DatabaseRequestReconciler) handleSeed(
 	}
 	logger.Info("Found seed connection", "connectionName", seedInfo.conn.name)
 
-	// if we got a provider connection and db info we set the database info.
-	if err = r.RelationalDatabaseClient.SetDatabaseInfo(
-		ctx,
-		seedInfo.conn.getDSN(false),
-		databaseRequest.Name,
-		databaseRequest.Namespace,
-		databaseRequest.Spec.Type,
-		database.RelationalDatabaseInfo{
-			Username: seedInfo.dbInfo.userName,
-			Password: seedInfo.dbInfo.password,
-			Dbname:   seedInfo.dbInfo.database,
-		},
-	); err != nil {
-		return nil, err
+	databaseRequest.Status.DatabaseInfo = &crdv1alpha1.DatabaseInfo{
+		Username:     seedInfo.dbInfo.userName,
+		Databasename: seedInfo.dbInfo.database,
 	}
-	logger.Info("Set database info", "username", seedInfo.dbInfo.userName, "database", seedInfo.dbInfo.database)
-	// get rid of the seed secret
-	if err := r.Delete(ctx, &v1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      databaseRequest.Spec.Seed.Name,
-			Namespace: databaseRequest.Spec.Seed.Namespace,
-		},
-	}); err != nil {
-		return nil, err
+	databaseRequest.Status.ObservedDatabaseConnectionReference = seedInfo.databaseProviderRef
+	if err := r.Status().Update(ctx, databaseRequest); err != nil {
+		return nil, fmt.Errorf("failed to record the seeded database in the status: %w", err)
 	}
-	logger.Info("Deleted seed secret", "secret", databaseRequest.Spec.Seed.Name)
+	logger.Info("Recorded seed database info", "username", seedInfo.dbInfo.userName, "database", seedInfo.dbInfo.database)
 	return seedInfo, nil
+}
+
+// deleteSeedSecret removes the seed secret once its credentials have been moved into the database request secret
+func (r *DatabaseRequestReconciler) deleteSeedSecret(ctx context.Context, seed *v1.SecretReference) error {
+	if err := r.Delete(ctx, &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: seed.Name, Namespace: seed.Namespace},
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	log.FromContext(ctx).Info("Deleted seed secret", "secret", seed.Name)
+	return nil
 }
 
 // handleService creates or updates the service for the database request
@@ -516,7 +523,7 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 
 // createDatabase creates the database based on the database request
 func (r *DatabaseRequestReconciler) createDatabase(
-	ctx context.Context, databaseRequest *crdv1alpha1.DatabaseRequest) error {
+	ctx context.Context, databaseRequest *crdv1alpha1.DatabaseRequest) (*dbInfo, error) {
 	logger := log.FromContext(ctx)
 	switch databaseRequest.Spec.Type {
 	case mysqlType, postgresType:
@@ -524,24 +531,26 @@ func (r *DatabaseRequestReconciler) createDatabase(
 		// Note at the moment we only have one "primary" connection per database request
 		// Implementing additional users would require to extend the logic here
 		logger.Info("Creating relational database")
-		if err := r.relationalDatabaseOperation(ctx, create, databaseRequest, nil); err != nil {
-			return fmt.Errorf("%s db creation failed: %w", databaseRequest.Spec.Type, err)
+		created := &dbInfo{}
+		if err := r.relationalDatabaseOperation(ctx, create, databaseRequest, created); err != nil {
+			return nil, fmt.Errorf("%s db creation failed: %w", databaseRequest.Spec.Type, err)
 		}
 		if databaseRequest.Spec.DatabaseConnectionReference == nil {
-			return fmt.Errorf("%s db creation failed due to missing database connection reference", databaseRequest.Spec.Type)
+			return nil, fmt.Errorf("%s db creation failed due to missing database connection reference", databaseRequest.Spec.Type)
 		}
 		if databaseRequest.Status.DatabaseInfo == nil {
-			return fmt.Errorf("%s db creation failed due to missing database info", databaseRequest.Spec.Type)
+			return nil, fmt.Errorf("%s db creation failed due to missing database info", databaseRequest.Spec.Type)
 		}
+		return created, nil
 	case mongodbType:
 		logger.Info("Creating MongoDB database")
 	default:
 		// this should never happen, but just in case
 		logger.Error(ErrInvalidDatabaseType, "Unsupported database type", "type", databaseRequest.Spec.Type)
-		return fmt.Errorf("failed to create database: %w", ErrInvalidDatabaseType)
+		return nil, fmt.Errorf("failed to create database: %w", ErrInvalidDatabaseType)
 	}
 
-	return nil
+	return nil, nil
 }
 
 // seedDatabase returns the database information from the seed secret
@@ -616,14 +625,19 @@ type dbInfo struct {
 
 // getSecretData returns the secret data for the database
 func (m *dbInfo) getSecretData(name, serviceName string) map[string][]byte {
-	name = strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+	name = secretKeyPrefix(name)
 	return map[string][]byte{
 		fmt.Sprintf("%s_USERNAME", strings.ToUpper(name)): []byte(m.userName),
 		fmt.Sprintf("%s_PASSWORD", strings.ToUpper(name)): []byte(m.password),
 		fmt.Sprintf("%s_DATABASE", strings.ToUpper(name)): []byte(m.database),
 		fmt.Sprintf("%s_HOST", strings.ToUpper(name)):     []byte(serviceName),
-		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     []byte(fmt.Sprintf("%d", m.port)),
+		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     fmt.Appendf(nil, "%d", m.port),
 	}
+}
+
+// secretKeyPrefix returns the prefix of the keys in the secret of a database request
+func secretKeyPrefix(name string) string {
+	return strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
 }
 
 // dbInfoFromSeed returns a dbInfo struct from the seed secret
@@ -667,6 +681,124 @@ func dbInfoFromSeed(secret *v1.Secret) (*dbInfo, error) {
 	return info, nil
 }
 
+// relationalProvider holds the resolved provider, connection and connection details for a database request
+type relationalProvider struct {
+	provider   *crdv1alpha1.RelationalDatabaseProvider
+	connection *crdv1alpha1.Connection
+	conn       reldbConn
+}
+
+// resolveRelationalProvider finds the provider connection to use for a relational database operation.
+// For create it selects the provider connection with the lowest load, for every other operation
+// it uses the reference which is already set on the database request.
+func (r *DatabaseRequestReconciler) resolveRelationalProvider(
+	ctx context.Context,
+	operation string,
+	databaseRequest *crdv1alpha1.DatabaseRequest,
+) (*relationalProvider, error) {
+	databaseProvider := &crdv1alpha1.RelationalDatabaseProvider{}
+	connectionName := ""
+	if operation == create {
+		var err error
+		databaseProvider, connectionName, err = r.findRelationalDatabaseProvider(ctx, databaseRequest)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%s db operation %s failed to find database provider: %w", databaseRequest.Spec.Type, operation, err)
+		}
+	} else {
+		if databaseRequest.Spec.DatabaseConnectionReference == nil {
+			return nil, fmt.Errorf(
+				"%s db operation %s failed due to missing database connection reference", databaseRequest.Spec.Type, operation)
+		}
+		if err := r.Get(ctx, client.ObjectKey{
+			Name: databaseRequest.Spec.DatabaseConnectionReference.DatabaseObjectReference.Name,
+		}, databaseProvider); err != nil {
+			return nil, fmt.Errorf(
+				"%s db operation %s failed to get database provider: %w", databaseRequest.Spec.Type, operation, err)
+		}
+		connectionName = databaseRequest.Spec.DatabaseConnectionReference.Name
+	}
+	log.FromContext(ctx).Info(
+		"Found relational database provider", "provider", databaseProvider.Name, "connection", connectionName)
+
+	var connection *crdv1alpha1.Connection
+	for _, c := range databaseProvider.Spec.Connections {
+		if c.Name == connectionName {
+			conn := c
+			connection = &conn
+		}
+	}
+	if connection == nil {
+		return nil, fmt.Errorf("%s db operation %s failed to find database connection", databaseRequest.Spec.Type, operation)
+	}
+
+	secret := &v1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{
+		Name:      connection.PasswordSecretRef.Name,
+		Namespace: connection.PasswordSecretRef.Namespace,
+	}, secret); err != nil {
+		return nil, fmt.Errorf(
+			"%s db operation %s failed to get connection password from secret: %w", databaseRequest.Spec.Type, operation, err)
+	}
+
+	password := string(secret.Data["password"])
+	if password == "" {
+		return nil, fmt.Errorf("%s db operation %s failed due to empty password", databaseRequest.Spec.Type, operation)
+	}
+
+	return &relationalProvider{
+		provider:   databaseProvider,
+		connection: connection,
+		conn: reldbConn{
+			dbType:   databaseRequest.Spec.Type,
+			name:     connection.Name,
+			hostname: connection.Hostname,
+			username: connection.Username,
+			password: password,
+			port:     connection.Port,
+		},
+	}, nil
+}
+
+// resolveCredentials returns the credentials of the database request. The username and the database name are taken
+// from the status, or derived from the name and namespace if the request has not been created yet. The password is
+// taken from the secret of the database request. If there is no usable password a new one is generated and
+// regenerated is true, so the caller must make the provider match the returned credentials.
+func (r *DatabaseRequestReconciler) resolveCredentials(
+	ctx context.Context,
+	databaseRequest *crdv1alpha1.DatabaseRequest,
+) (info database.RelationalDatabaseInfo, regenerated bool, err error) {
+	secret := &v1.Secret{}
+	err = r.Get(ctx, types.NamespacedName{Name: databaseRequest.Name, Namespace: databaseRequest.Namespace}, secret)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return info, false, fmt.Errorf("failed to get secret %s: %w", databaseRequest.Name, err)
+	}
+
+	status := databaseRequest.Status.DatabaseInfo
+	if err == nil && status != nil {
+		password := secret.Data[secretKeyPrefix(databaseRequest.Spec.Name)+"_PASSWORD"]
+		if len(password) > 0 {
+			return database.RelationalDatabaseInfo{
+				Username: status.Username,
+				Password: string(password),
+				Dbname:   status.Databasename,
+			}, false, nil
+		}
+	}
+
+	if status != nil {
+		info.Username = status.Username
+		info.Dbname = status.Databasename
+	} else {
+		info.Username, info.Dbname = database.DeriveNames(databaseRequest.Namespace, databaseRequest.Name)
+	}
+	info.Password, err = database.GeneratePassword()
+	if err != nil {
+		return info, false, err
+	}
+	return info, true, nil
+}
+
 // relationalDatabaseOperation performs the relational database operations to create, drop and get database information
 func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 	ctx context.Context,
@@ -676,149 +808,101 @@ func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 ) error {
 	log.FromContext(ctx).Info("Performing relational database operation", "operation", operation)
 
-	// get the database provider, for info and drop we use the reference which is already set on the database request
-	// if not we error out.
-	// For create we list all database providers and check if the selector matches and if
-	// there are more than one provider with the same selector, we select the one with lower load.
-	databaseProvider := &crdv1alpha1.RelationalDatabaseProvider{}
-	connectionName := ""
-	if operation == create {
-		var err error
-		databaseProvider, connectionName, err = r.findRelationalDatabaseProvider(ctx, databaseRequest)
-		if err != nil {
-			return fmt.Errorf(
-				"%s db operation %s failed to find database provider: %w", databaseRequest.Spec.Type, operation, err)
-		}
-		log.FromContext(ctx).Info(
-			"Found relational database provider", "provider", databaseProvider.Name, "connection", connectionName)
-	} else {
-		if databaseRequest.Spec.DatabaseConnectionReference == nil {
-			return fmt.Errorf(
-				"%s db operation %s failed due to missing database connection reference", databaseRequest.Spec.Type, operation)
-		}
-		if err := r.Get(ctx, client.ObjectKey{
-			Name: databaseRequest.Spec.DatabaseConnectionReference.DatabaseObjectReference.Name,
-		}, databaseProvider); err != nil {
-			return fmt.Errorf(
-				"%s db operation %s failed to get database provider: %w", databaseRequest.Spec.Type, operation, err)
-		}
-		connectionName = databaseRequest.Spec.DatabaseConnectionReference.Name
-		log.FromContext(ctx).Info(
-			"Found relational database provider", "provider", databaseProvider.Name, "connection", connectionName)
+	rp, err := r.resolveRelationalProvider(ctx, operation, databaseRequest)
+	if err != nil {
+		return err
 	}
-
-	var connection *crdv1alpha1.Connection
-	for _, c := range databaseProvider.Spec.Connections {
-		log.FromContext(ctx).Info("Checking relational database provider database connection", "connection", c.Name)
-		if c.Name == connectionName {
-			conn := c          // Create a new variable and assign the value of c to it
-			connection = &conn // Assign the address of the new variable to connection
-		}
-	}
-	if connection == nil {
-		return fmt.Errorf("%s db operation %s failed to find database connection", databaseRequest.Spec.Type, operation)
-	}
-
-	secret := &v1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{
-		Name:      connection.PasswordSecretRef.Name,
-		Namespace: connection.PasswordSecretRef.Namespace,
-	}, secret); err != nil {
-		return fmt.Errorf(
-			"%s db operation %s failed to get connection password from secret: %w", databaseRequest.Spec.Type, operation, err)
-	}
-
-	password := string(secret.Data["password"])
-	if password == "" {
-		return fmt.Errorf("%s db operation %s failed due to empty password", databaseRequest.Spec.Type, operation)
-	}
-
-	conn := reldbConn{
-		dbType:   databaseRequest.Spec.Type,
-		name:     connection.Name,
-		hostname: connection.Hostname,
-		username: connection.Username,
-		password: password,
-		port:     connection.Port,
-	}
+	conn := rp.conn
+	dbType := databaseRequest.Spec.Type
 
 	switch operation {
 	case create:
 		log.FromContext(ctx).Info("Creating relational database", "database", databaseRequest.Name)
-		info, err := r.RelationalDatabaseClient.CreateDatabase(
-			ctx,
-			conn.getDSN(false),
-			databaseRequest.Name,
-			databaseRequest.Namespace,
-			databaseRequest.Spec.Type,
-			conn.username,
-		)
+		creds, _, err := r.resolveCredentials(ctx, databaseRequest)
 		if err != nil {
-			return fmt.Errorf("%s db operation %s failed: %w", databaseRequest.Spec.Type, operation, err)
+			return fmt.Errorf("%s db operation %s failed: %w", dbType, operation, err)
+		}
+		if err := r.RelationalDatabaseClient.EnsureDatabase(ctx, conn.getDSN(false), dbType, conn.username, creds); err != nil {
+			return fmt.Errorf("%s db operation %s failed: %w", dbType, operation, err)
 		}
 		dbRef := &crdv1alpha1.DatabaseConnectionReference{
-			Name: connection.Name,
+			Name: rp.connection.Name,
 			DatabaseObjectReference: v1.ObjectReference{
-				Kind:            databaseProvider.Kind,
-				Name:            databaseProvider.Name,
-				UID:             databaseProvider.UID,
-				ResourceVersion: databaseProvider.ResourceVersion,
+				Kind:            rp.provider.Kind,
+				Name:            rp.provider.Name,
+				UID:             rp.provider.UID,
+				ResourceVersion: rp.provider.ResourceVersion,
 			},
 		}
 		databaseRequest.Status.ObservedDatabaseConnectionReference = dbRef
 		databaseRequest.Status.DatabaseInfo = &crdv1alpha1.DatabaseInfo{
-			Username:     info.Username,
-			Databasename: info.Dbname,
+			Username:     creds.Username,
+			Databasename: creds.Dbname,
 		}
 		if err := r.Status().Update(ctx, databaseRequest); err != nil {
-			return fmt.Errorf(
-				"%s db operation %s failed to update database request: %w", databaseRequest.Spec.Type, operation, err)
+			return fmt.Errorf("%s db operation %s failed to update database request: %w", dbType, operation, err)
 		}
 		databaseRequest.Spec.DatabaseConnectionReference = dbRef
+		if databaseInfo != nil {
+			databaseInfo.fill(creds, conn)
+		}
 		return nil
 	case drop:
+		if databaseRequest.Status.DatabaseInfo == nil {
+			return fmt.Errorf("%s db operation %s failed due to missing database info", dbType, operation)
+		}
 		if err := r.RelationalDatabaseClient.DropDatabase(
 			ctx,
 			conn.getDSN(false),
-			databaseRequest.Name,
-			databaseRequest.Namespace,
-			databaseRequest.Spec.Type,
+			dbType,
+			databaseRequest.Status.DatabaseInfo.Username,
+			databaseRequest.Status.DatabaseInfo.Databasename,
 		); err != nil {
-			return fmt.Errorf("%s db opration %s failed: %w", databaseRequest.Spec.Type, operation, err)
+			return fmt.Errorf("%s db operation %s failed: %w", dbType, operation, err)
 		}
 		databaseRequest.Status.ObservedDatabaseConnectionReference = nil
 		if err := r.Status().Update(ctx, databaseRequest); err != nil {
-			return fmt.Errorf(
-				"%s db operation %s failed to update database request: %w", databaseRequest.Spec.Type, operation, err)
+			return fmt.Errorf("%s db operation %s failed to update database request: %w", dbType, operation, err)
 		}
 		databaseRequest.Spec.DatabaseConnectionReference = nil
 		return nil
 	case info:
-		// check if the dbInfo is not nil
 		if databaseInfo == nil {
-			return fmt.Errorf("%s db operation %s failed due to missing dbInfo", databaseRequest.Spec.Type, operation)
+			return fmt.Errorf("%s db operation %s failed due to missing dbInfo", dbType, operation)
 		}
-		// get the database information
-		info, err := r.RelationalDatabaseClient.GetDatabaseInfo(
-			ctx,
-			conn.getDSN(false),
-			databaseRequest.Name,
-			databaseRequest.Namespace,
-			databaseRequest.Spec.Type,
-		)
+		creds, regenerated, err := r.resolveCredentials(ctx, databaseRequest)
 		if err != nil {
-			return fmt.Errorf(
-				"%s db operation %s failed to get database information: %w", databaseRequest.Spec.Type, operation, err)
+			return fmt.Errorf("%s db operation %s failed to get database information: %w", dbType, operation, err)
 		}
-		databaseInfo.userName = info.Username
-		databaseInfo.password = info.Password
-		databaseInfo.database = info.Dbname
-		databaseInfo.hostName = conn.hostname
-		databaseInfo.port = conn.port
+		if regenerated {
+			// the secret was lost, make the provider match the new password
+			log.FromContext(ctx).Info("Credentials secret is missing, setting a new password", "database", databaseRequest.Name)
+			if err := r.RelationalDatabaseClient.EnsureDatabase(
+				ctx, conn.getDSN(false), dbType, conn.username, creds); err != nil {
+				return fmt.Errorf("%s db operation %s failed to reset the password: %w", dbType, operation, err)
+			}
+			databaseRequest.Status.DatabaseInfo = &crdv1alpha1.DatabaseInfo{
+				Username:     creds.Username,
+				Databasename: creds.Dbname,
+			}
+			if err := r.Status().Update(ctx, databaseRequest); err != nil {
+				return fmt.Errorf("%s db operation %s failed to update database request: %w", dbType, operation, err)
+			}
+		}
+		databaseInfo.fill(creds, conn)
 		return nil
 	default:
-		return fmt.Errorf("%s db operation %s failed due to invalid operation", databaseRequest.Spec.Type, operation)
+		return fmt.Errorf("%s db operation %s failed due to invalid operation", dbType, operation)
 	}
+}
+
+// fill sets the credentials and the connection details
+func (m *dbInfo) fill(creds database.RelationalDatabaseInfo, conn reldbConn) {
+	m.userName = creds.Username
+	m.password = creds.Password
+	m.database = creds.Dbname
+	m.hostName = conn.hostname
+	m.port = conn.port
 }
 
 // seedDatabaseInfo is a struct to hold the seed database information
@@ -987,6 +1071,10 @@ func (r *DatabaseRequestReconciler) relDBDeletion(
 ) error {
 	log.FromContext(ctx).Info("Deleting relational database")
 
+	if databaseRequest.Status.DatabaseInfo == nil {
+		// nothing was ever created on a provider
+		return nil
+	}
 	// check the status to find the object reference to the database provider
 	if databaseRequest.Spec.DatabaseConnectionReference == nil {
 		// if there is no reference, we can't delete the database.

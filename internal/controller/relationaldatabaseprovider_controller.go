@@ -212,21 +212,6 @@ func (r *RelationalDatabaseProviderReconciler) Reconcile(ctx context.Context, re
 			continue
 		}
 
-		// check if the database is initialized
-		err = r.RelDBClient.Initialize(ctx, conn.getDSN(false), instance.Spec.Type)
-		if err != nil {
-			errors = append(errors, err)
-			dbStatus = append(dbStatus, crdv1alpha1.ConnectionStatus{
-				Name:     conn.name,
-				Hostname: conn.hostname,
-				Status:   "unavailable",
-				Enabled:  conn.enabled,
-			})
-			promRelationalDatabaseProviderConnectionVersion.WithLabelValues(
-				instance.Spec.Type, req.Name, instance.Spec.Selector, conn.hostname, conn.username, version).Set(0)
-			continue
-		}
-
 		dbStatus = append(dbStatus, crdv1alpha1.ConnectionStatus{
 			Name:            conn.name,
 			Hostname:        conn.hostname,
