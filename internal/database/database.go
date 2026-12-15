@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	md "github.com/go-sql-driver/mysql"
 	"github.com/lib/pq"
@@ -348,7 +349,7 @@ func DeriveNames(namespace, name string) (username, dbname string) {
 	sum := sha256.Sum256([]byte(namespace + "/" + name))
 	hash := hex.EncodeToString(sum[:])
 
-	username = "u" + hash[:maxUsernameLength-1]
+	username = deriveUsername(namespace, name, hash)
 
 	prefix := namespace
 	if len(prefix) > 50 {
@@ -360,4 +361,29 @@ func DeriveNames(namespace, name string) (username, dbname string) {
 	}
 	dbname = fmt.Sprintf("%s_%s", prefix, hash[:suffixLength])
 	return username, dbname
+}
+
+// deriveUsername builds a username that contains as much of the namespace and name as fits in the
+// maximum username length, followed by a short hash to keep it unique.
+func deriveUsername(namespace, name, hash string) string {
+	const hashLength = 4
+	combined := sanitizeIdentifier(namespace) + "_" + sanitizeIdentifier(name)
+	if limit := maxUsernameLength - hashLength - 1; len(combined) > limit {
+		combined = combined[:limit]
+	}
+	username := combined + "_" + hash[:hashLength]
+	if username[0] >= '0' && username[0] <= '9' {
+		username = "u" + username[1:]
+	}
+	return username
+}
+
+func sanitizeIdentifier(value string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(value) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
 }

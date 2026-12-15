@@ -9,8 +9,8 @@ func TestDeriveNames(t *testing.T) {
 	longNamespace := strings.Repeat("a", 80)
 	for _, namespace := range []string{"default", "my-project-main", longNamespace} {
 		username, dbname := DeriveNames(namespace, "mariadb")
-		if len(username) != maxUsernameLength {
-			t.Errorf("username %q has length %d, want %d", username, len(username), maxUsernameLength)
+		if len(username) > maxUsernameLength {
+			t.Errorf("username %q has length %d, want at most %d", username, len(username), maxUsernameLength)
 		}
 		if len(dbname) > maxDatabaseNameLength {
 			t.Errorf("dbname %q has length %d, want at most %d", dbname, len(dbname), maxDatabaseNameLength)
