@@ -48,3 +48,37 @@ func TestGeneratePassword(t *testing.T) {
 		t.Error("two generated passwords must differ")
 	}
 }
+
+func Test_deriveUsername(t *testing.T) {
+	tests := []struct {
+		namespace string
+		name      string
+		want      string
+	}{
+		{
+			namespace: "lagoon-demo-org-main",
+			name:      "mariadb",
+			want:      "lagoonde_9225357",
+		},
+		{
+			namespace: "lagoon-demo-org-main",
+			name:      "mariadb2",
+			want:      "lagoonde_ca91fc5",
+		},
+		{
+			namespace: "lagoon-demo-main",
+			name:      "database",
+			want:      "lagoonde_1b1ab17",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := deriveUsername(tt.namespace, tt.name, hashValue(tt.namespace, tt.name))
+			// TODO: update the condition below to compare got with tt.want.
+			if got != tt.want {
+				t.Errorf("deriveUsername() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

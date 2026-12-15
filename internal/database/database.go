@@ -342,12 +342,17 @@ func GeneratePassword() (string, error) {
 	return string(result), nil
 }
 
+func hashValue(namespace, name string) string {
+	sum := sha256.Sum256([]byte(namespace + "/" + name))
+	hash := hex.EncodeToString(sum[:])
+	return hash
+}
+
 // DeriveNames deterministically derives the username and the database name for a database request.
 // The same name and namespace always result in the same username and database name, which makes it possible
 // to recover from a lost credentials secret by only resetting the password.
 func DeriveNames(namespace, name string) (username, dbname string) {
-	sum := sha256.Sum256([]byte(namespace + "/" + name))
-	hash := hex.EncodeToString(sum[:])
+	hash := hashValue(namespace, name)
 
 	username = deriveUsername(namespace, name, hash)
 
@@ -366,7 +371,7 @@ func DeriveNames(namespace, name string) (username, dbname string) {
 // deriveUsername builds a username that contains as much of the namespace and name as fits in the
 // maximum username length, followed by a short hash to keep it unique.
 func deriveUsername(namespace, name, hash string) string {
-	const hashLength = 4
+	const hashLength = 7
 	combined := sanitizeIdentifier(namespace) + "_" + sanitizeIdentifier(name)
 	if limit := maxUsernameLength - hashLength - 1; len(combined) > limit {
 		combined = combined[:limit]
