@@ -2,10 +2,13 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/big"
 
 	md "github.com/go-sql-driver/mysql"
 	"github.com/lib/pq"
@@ -52,27 +55,15 @@ type RelationalDatabaseInterface interface {
 	// Higher values indicate more data and indexes.
 	Load(ctx context.Context, dsn string, dbType string) (int, error)
 
-	// Initialize initializes the relational database
-	// This is used by the database {MySQL,PostgreSQL} provider to initialize the relational database.
-	// It does setup the dbass_controller database.
+	// EnsureDatabase makes the database, user and password on the server match info.
+	// It creates the database and user if they do not exist, resets the password of an existing user
+	// and grants the user permissions on the database.
 	// This function is idempotent and can be called multiple times without side effects.
-	Initialize(ctx context.Context, dsn string, dbType string) error
+	EnsureDatabase(ctx context.Context, dsn, dbType, providerUsername string, info RelationalDatabaseInfo) error
 
-	// CreateDatabase creates a database in the relational database if it does not exist.
-	// It also creates a user and grants the user permissions on the database.
+	// DropDatabase drops the database and the user on the server if they exist.
 	// This function is idempotent and can be called multiple times without side effects.
-	// returns the database name, username, and password
-	CreateDatabase(ctx context.Context, dsn, name, namespace, dbType string, providerUsername string) (RelationalDatabaseInfo, error)
-
-	// DropDatabase drops a database in the MySQL or PostgreSQL database if it exists.
-	// This function is idempotent and can be called multiple times without side effects.
-	DropDatabase(ctx context.Context, dsn, name, namespace, dbType string) error
-
-	// GetDatabaseInfo returns the database name, username, and password for the given name and namespace.
-	GetDatabaseInfo(ctx context.Context, dsn, name, namespace, dbType string) (RelationalDatabaseInfo, error)
-
-	// SetDatabaseInfo sets the database name, username, and password for the given name and namespace.
-	SetDatabaseInfo(ctx context.Context, dsn, name, namespace, dbType string, info RelationalDatabaseInfo) error
+	DropDatabase(ctx context.Context, dsn, dbType, username, dbname string) error
 }
 
 // RelationalDatabaseImpl is the implementation of the RelationalDatabaseInterface
@@ -193,217 +184,139 @@ func (ri *RelationalDatabaseImpl) Load(ctx context.Context, dsn string, dbType s
 	return int(totalLoadMB), nil
 }
 
-// Initialize initializes the MySQL or PostgreSQL database
-// This is used by the database {MySQL,PostgreSQL} provider to initialize the MySQL or PostgreSQL database.
-// It does setup the dbass_controller database.
+// EnsureDatabase makes the database, the user and the user's password in the MySQL or PostgreSQL server match info.
+// The database and the user are created if they do not exist, the password of an existing user is always reset to
+// info.Password and the user is granted permissions on the database.
 // This function is idempotent and can be called multiple times without side effects.
-func (ri *RelationalDatabaseImpl) Initialize(ctx context.Context, dsn string, dbType string) error {
-	log.FromContext(ctx).Info("Initializing database", "dbType", dbType)
-	db, err := ri.GetConnection(ctx, dsn, dbType)
-	if err != nil {
-		return fmt.Errorf("initialize failed to open %s database: %w", dbType, err)
-	}
-
-	switch dbType {
-	case mysql:
-		_, err = db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS dbaas_controller")
-		if err != nil {
-			return fmt.Errorf("initialize failed to create %s database: %w", dbType, err)
-		}
-
-		_, err = db.ExecContext(ctx, "USE dbaas_controller")
-		if err != nil {
-			return fmt.Errorf("initialize failed to use %s database: %w", dbType, err)
-		}
-
-		_, err = db.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS users (
-			id INT AUTO_INCREMENT PRIMARY KEY,
-			name VARCHAR(255) NOT NULL,
-			namespace VARCHAR(255) NOT NULL,
-			username VARCHAR(16) NOT NULL UNIQUE,
-			password VARCHAR(255) NOT NULL,
-			dbname VARCHAR(255) NOT NULL UNIQUE,
-			CONSTRAINT unique_name_namespace UNIQUE (name, namespace)
-		) ENGINE=InnoDB`)
-		if err != nil {
-			return fmt.Errorf("initialize failed to create %s table: %w", dbType, err)
-		}
-	case postgres:
-		_, err := db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS dbaas_controller")
-		if err != nil {
-			return fmt.Errorf("initialize failed to create %s database: %w", dbType, err)
-		}
-
-		_, err = db.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS dbaas_controller.users (
-			id SERIAL PRIMARY KEY,
-			name VARCHAR(255) NOT NULL,
-			namespace VARCHAR(255) NOT NULL,
-			username VARCHAR(16) NOT NULL UNIQUE,
-			password VARCHAR(255) NOT NULL,
-			dbname VARCHAR(255) NOT NULL UNIQUE,
-			CONSTRAINT unique_name_namespace UNIQUE (name, namespace)
-		)`)
-		if err != nil {
-			return fmt.Errorf("initialize failed to create %s table: %w", dbType, err)
-		}
-	default:
-		return fmt.Errorf("initialize failed to initialize %s database: unsupported dbType", dbType)
-	}
-
-	return nil
-}
-
-// CreateDatabase creates a database in the MySQL or PostgreSQL server if it does not exist.
-func (ri *RelationalDatabaseImpl) CreateDatabase(
+func (ri *RelationalDatabaseImpl) EnsureDatabase(
 	ctx context.Context,
-	dsn, name, namespace string,
-	dbType string,
-	providerUsername string,
-) (RelationalDatabaseInfo, error) {
-	log.FromContext(ctx).Info("Creating database", "dbType", dbType)
+	dsn, dbType, providerUsername string,
+	info RelationalDatabaseInfo,
+) error {
+	log.FromContext(ctx).Info("Ensuring database", "dbType", dbType, "database", info.Dbname, "username", info.Username)
 	db, err := ri.GetConnection(ctx, dsn, dbType)
 	if err != nil {
-		return RelationalDatabaseInfo{}, fmt.Errorf("create database failed to open %s database: %w", dbType, err)
+		return fmt.Errorf("ensure database failed to open %s database: %w", dbType, err)
 	}
 
-	var info RelationalDatabaseInfo
 	switch dbType {
 	case mysql:
-		info, err = ri.databaseInfoMySQL(ctx, dsn, name, namespace)
-		if err != nil {
-			return info, fmt.Errorf("create %s database failed to get database info: %w", dbType, err)
-		}
-		// Create the database
 		_, err = db.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", info.Dbname))
 		if err != nil {
-			return info, fmt.Errorf(
-				"create %s database error in creating the database `%s`: %w", dbType, info.Dbname, err)
+			return fmt.Errorf(
+				"ensure %s database error in creating the database `%s`: %w", dbType, info.Dbname, err)
 		}
-		// Create the user and grant permissions
-		// Use prepared statements to avoid SQL injection vulnerabilities.
 		_, err = db.ExecContext(
 			ctx, fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'", info.Username, info.Password))
 		if err != nil {
-			return info, fmt.Errorf("create %s database error creating user `%s`: %w", dbType, info.Username, err)
+			return fmt.Errorf("ensure %s database error creating user `%s`: %w", dbType, info.Username, err)
 		}
-
+		_, err = db.ExecContext(
+			ctx, fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s'", info.Username, info.Password))
+		if err != nil {
+			return fmt.Errorf("ensure %s database error setting password for user `%s`: %w", dbType, info.Username, err)
+		}
 		_, err = db.ExecContext(ctx, fmt.Sprintf(
 			"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, "+
 				"INDEX, ALTER, CREATE TEMPORARY TABLES, LOCK TABLES, "+
 				"EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON `%s`.* TO '%s'@'%%'",
 			info.Dbname, info.Username))
 		if err != nil {
-			return info, fmt.Errorf(
-				"create %s database error granting privileges to user `%s` on database `%s`: %w",
+			return fmt.Errorf(
+				"ensure %s database error granting privileges to user `%s` on database `%s`: %w",
 				dbType, info.Username, info.Dbname, err)
 		}
-
 		_, err = db.ExecContext(ctx, "FLUSH PRIVILEGES")
 		if err != nil {
-			return info, fmt.Errorf("create %s database error flushing privileges: %w", dbType, err)
+			return fmt.Errorf("ensure %s database error flushing privileges: %w", dbType, err)
 		}
 	case postgres:
-		info, err = ri.databaseInfoPostgreSQL(ctx, dsn, name, namespace)
-		if err != nil {
-			return info, fmt.Errorf("create database failed to get %s database info: %w", dbType, err)
-		}
-
-		// Check if user exists and create or update the user
 		var userExists int
-		if err := db.QueryRow(
-			fmt.Sprintf("SELECT 1 FROM pg_roles WHERE rolname='%s'", info.Username),
+		if err := db.QueryRowContext(
+			ctx, "SELECT 1 FROM pg_roles WHERE rolname = $1", info.Username,
 		).Scan(&userExists); err != nil && err != sql.ErrNoRows {
-			return info, fmt.Errorf(
-				"create %s database error in check if user exists in database `%s`: %w", dbType, info.Dbname, err)
+			return fmt.Errorf(
+				"ensure %s database error in check if user exists in database `%s`: %w", dbType, info.Dbname, err)
 		}
 
 		if userExists == 0 {
-			// Create the user with encrypted password
-			if _, err := db.Exec(
-				fmt.Sprintf("CREATE USER \"%s\" WITH ENCRYPTED PASSWORD '%s'", info.Username, info.Password),
+			if _, err := db.ExecContext(
+				ctx, fmt.Sprintf("CREATE USER \"%s\" WITH ENCRYPTED PASSWORD '%s'", info.Username, info.Password),
 			); err != nil {
-				return info, fmt.Errorf(
-					"create %s database error in create user in database `%s`: %w", dbType, info.Dbname, err)
+				return fmt.Errorf(
+					"ensure %s database error in create user in database `%s`: %w", dbType, info.Dbname, err)
+			}
+		} else {
+			if _, err := db.ExecContext(
+				ctx, fmt.Sprintf("ALTER USER \"%s\" WITH ENCRYPTED PASSWORD '%s'", info.Username, info.Password),
+			); err != nil {
+				return fmt.Errorf(
+					"ensure %s database error in setting password for user `%s`: %w", dbType, info.Username, err)
 			}
 		}
 
-		// Give dbaas-operator access to the User
-		if _, err := db.Exec(fmt.Sprintf("GRANT \"%s\" TO \"%s\";", info.Username, providerUsername)); err != nil {
-			return info, fmt.Errorf(
-				"create %s database error in grant user access to `%s`: %w", dbType, info.Username, err)
+		// Give the provider user access to the user
+		if _, err := db.ExecContext(
+			ctx, fmt.Sprintf("GRANT \"%s\" TO \"%s\";", info.Username, providerUsername),
+		); err != nil {
+			return fmt.Errorf(
+				"ensure %s database error in grant user access to `%s`: %w", dbType, info.Username, err)
 		}
 
-		// Create the database
-		if _, err := db.Exec(fmt.Sprintf("CREATE DATABASE \"%s\" OWNER \"%s\"", info.Dbname, info.Username)); err != nil {
+		if _, err := db.ExecContext(
+			ctx, fmt.Sprintf("CREATE DATABASE \"%s\" OWNER \"%s\"", info.Dbname, info.Username),
+		); err != nil {
 			if pqErr, ok := err.(*pq.Error); !ok || ok && pqErr.Code != "42P04" {
 				// either the error is not a pq.Error or it is a pq.Error but not a duplicate_database error
 				// 42P04 is the error code for duplicate_database
-				return info, fmt.Errorf(
-					"create %s database error in creating the database `%s`: %w", dbType, info.Dbname, err)
+				return fmt.Errorf(
+					"ensure %s database error in creating the database `%s`: %w", dbType, info.Dbname, err)
 			}
 		}
 	default:
-		return RelationalDatabaseInfo{}, fmt.Errorf(
-			"create database failed to create %s database: unsupported dbType", dbType)
+		return fmt.Errorf("ensure database failed to ensure %s database: unsupported dbType", dbType)
 	}
 
-	return info, nil
+	return nil
 }
 
-// DropDatabase drops a database in the MySQL or PostgreSQL database if it exists.
-func (ri *RelationalDatabaseImpl) DropDatabase(ctx context.Context, dsn, name, namespace, dbType string) error {
-	log.FromContext(ctx).Info("Dropping database", "dbType", dbType)
+// DropDatabase drops the database and the user in the MySQL or PostgreSQL server if they exist.
+func (ri *RelationalDatabaseImpl) DropDatabase(ctx context.Context, dsn, dbType, username, dbname string) error {
+	log.FromContext(ctx).Info("Dropping database", "dbType", dbType, "database", dbname, "username", username)
 	db, err := ri.GetConnection(ctx, dsn, dbType)
 	if err != nil {
 		return fmt.Errorf("drop database failed to open %s database: %w", dbType, err)
 	}
 
-	info := RelationalDatabaseInfo{}
 	switch dbType {
 	case mysql:
-		info, err = ri.databaseInfoMySQL(ctx, dsn, name, namespace)
-		if err != nil {
-			return fmt.Errorf("drop database failed to get database info: %w", err)
-		}
-		// Drop the database
-		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", info.Dbname))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbname))
 		if err != nil {
 			return fmt.Errorf("drop database failed to drop %s database: %w", dbType, err)
 		}
-		// Drop the user
-		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", info.Username))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", username))
 		if err != nil {
 			return fmt.Errorf("drop database failed to drop user: %w", err)
 		}
-		// flush privileges
 		_, err = db.ExecContext(ctx, "FLUSH PRIVILEGES")
 		if err != nil {
 			return fmt.Errorf("drop database failed to flush privileges: %w", err)
 		}
 	case postgres:
-		info, err = ri.databaseInfoPostgreSQL(ctx, dsn, name, namespace)
-		if err != nil {
-			return fmt.Errorf("drop database failed to get database info: %w", err)
-		}
 		// Disconnect all users from the database
-		_, err = db.Exec(
-			fmt.Sprintf(
-				"SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity WHERE pg_stat_activity.datname = '%s' AND pid <> pg_backend_pid()", // nolint: lll
-				info.Dbname,
-			),
+		_, err = db.ExecContext(
+			ctx,
+			"SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity WHERE pg_stat_activity.datname = $1 AND pid <> pg_backend_pid()", // nolint: lll
+			dbname,
 		)
 		if err != nil {
 			return fmt.Errorf("drop database failed to disconnect users from %s database: %w", dbType, err)
 		}
-		// Drop the database
-		_, err = db.Exec(fmt.Sprintf("DROP DATABASE IF EXISTS \"%s\"", info.Dbname))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS \"%s\"", dbname))
 		if err != nil {
 			return fmt.Errorf("drop database failed to drop %s database: %w", dbType, err)
 		}
-		// Drop the user
-		_, err = db.Exec(fmt.Sprintf("DROP USER IF EXISTS \"%s\"", info.Username))
+		_, err = db.ExecContext(ctx, fmt.Sprintf("DROP USER IF EXISTS \"%s\"", username))
 		if err != nil {
 			return fmt.Errorf("drop database failed to drop user: %w", err)
 		}
@@ -413,192 +326,38 @@ func (ri *RelationalDatabaseImpl) DropDatabase(ctx context.Context, dsn, name, n
 	return nil
 }
 
-// generateRandomString generates a random string of specified length
-func generateRandomString(length int) string {
+// GeneratePassword generates a random password that is valid for MySQL and PostgreSQL
+func GeneratePassword() (string, error) {
 	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	result := make([]byte, length)
+	result := make([]byte, maxPasswordLength)
+	limit := big.NewInt(int64(len(chars)))
 	for i := range result {
-		result[i] = chars[rand.Intn(len(chars))]
-	}
-	return string(result)
-}
-
-// createUserInfo creates a random username, password, and database name
-func createUserInfo(_ context.Context, namespace string) RelationalDatabaseInfo {
-	info := RelationalDatabaseInfo{
-		Username: generateRandomString(maxUsernameLength),
-		Password: generateRandomString(maxPasswordLength),
-	}
-
-	dbnamePrefix := namespace
-	if len(dbnamePrefix) > 50 {
-		dbnamePrefix = dbnamePrefix[:50]
-	}
-
-	info.Dbname = fmt.Sprintf(
-		"%s_%s", dbnamePrefix, generateRandomString(maxDatabaseNameLength-len(dbnamePrefix)-1))
-
-	return info
-}
-
-// databaseInfoMySQL returns the username, password, and database name for the given name and namespace.
-// It also creates the user and database if they do not exist.
-// This function is idempotent and can be called multiple times without side effects.
-func (ri *RelationalDatabaseImpl) databaseInfoMySQL(
-	ctx context.Context,
-	dsn, name, namespace string,
-) (RelationalDatabaseInfo, error) {
-	var info RelationalDatabaseInfo
-
-	db, err := ri.GetConnection(ctx, dsn, mysql)
-	if err != nil {
-		return RelationalDatabaseInfo{}, fmt.Errorf("create database failed to open %s database: %w", mysql, err)
-	}
-
-	_, err = db.ExecContext(ctx, "USE dbaas_controller")
-	if err != nil {
-		return info, fmt.Errorf("failed to select database: %w", err)
-	}
-
-	// Check if the username and database name already exist
-	// Use prepared statements to avoid SQL injection vulnerabilities.
-	err = db.QueryRowContext(
-		ctx, "SELECT username, password, dbname FROM users WHERE name = ? AND namespace = ?", name, namespace).Scan(
-		&info.Username,
-		&info.Password,
-		&info.Dbname,
-	)
-	if err != nil {
-		// check if the error is a not found error
-		if err != sql.ErrNoRows {
-			return info, fmt.Errorf("failed %s to query users table: %w", mysql, err)
-		}
-
-		info = createUserInfo(ctx, namespace)
-		// Insert the user into the users table
-		_, err = db.ExecContext(
-			ctx, "INSERT INTO users (name, namespace, username, password, dbname) VALUES (?, ?, ?, ?, ?)",
-			name, namespace, info.Username, info.Password, info.Dbname)
+		idx, err := rand.Int(rand.Reader, limit)
 		if err != nil {
-			return info, fmt.Errorf("failed to insert user into users table: %w", err)
+			return "", fmt.Errorf("failed to generate password: %w", err)
 		}
+		result[i] = chars[idx.Int64()]
 	}
-	return info, nil
+	return string(result), nil
 }
 
-// insertUserinfoIntoMysql inserts the user into the users table
-// This function is idempotent and can be called multiple times without side effects.
-func (ri *RelationalDatabaseImpl) insertUserInfoIntoMysql(
-	ctx context.Context,
-	dsn, name, namespace string,
-	info RelationalDatabaseInfo,
-) error {
-	db, err := ri.GetConnection(ctx, dsn, mysql)
-	if err != nil {
-		return fmt.Errorf("set database info failed to open %s database: %w", mysql, err)
-	}
-	_, err = db.ExecContext(ctx, "USE dbaas_controller")
-	if err != nil {
-		return fmt.Errorf("failed to select database: %w", err)
-	}
-	// Insert the user into the users table
-	_, err = db.ExecContext(
-		ctx, "INSERT IGNORE INTO users (name, namespace, username, password, dbname) VALUES (?, ?, ?, ?, ?)",
-		name, namespace, info.Username, info.Password, info.Dbname)
-	if err != nil {
-		return fmt.Errorf("failed to insert user into users table: %w", err)
-	}
-	return nil
-}
+// DeriveNames deterministically derives the username and the database name for a database request.
+// The same name and namespace always result in the same username and database name, which makes it possible
+// to recover from a lost credentials secret by only resetting the password.
+func DeriveNames(namespace, name string) (username, dbname string) {
+	sum := sha256.Sum256([]byte(namespace + "/" + name))
+	hash := hex.EncodeToString(sum[:])
 
-// databaseInfoPostgreSQL returns the username, password, and database name for the given name and namespace.
-// It also creates the user and database if they do not exist.
-// This function is idempotent and can be called multiple times without side effects.
-func (ri *RelationalDatabaseImpl) databaseInfoPostgreSQL(
-	ctx context.Context,
-	dsn, name, namespace string,
-) (RelationalDatabaseInfo, error) {
-	var info RelationalDatabaseInfo
+	username = "u" + hash[:maxUsernameLength-1]
 
-	db, err := ri.GetConnection(ctx, dsn, postgres)
-	if err != nil {
-		return RelationalDatabaseInfo{}, fmt.Errorf("create database failed to open %s database: %w", postgres, err)
+	prefix := namespace
+	if len(prefix) > 50 {
+		prefix = prefix[:50]
 	}
-
-	// select username, password and dbname from the users table
-	err = db.QueryRowContext(
-		ctx, "SELECT username, password, dbname FROM dbaas_controller.users WHERE name = $1 AND namespace = $2",
-		name, namespace).Scan(
-		&info.Username,
-		&info.Password,
-		&info.Dbname,
-	)
-	if err != nil {
-		// check if the error is a not found error
-		if err != sql.ErrNoRows {
-			return info, fmt.Errorf("failed %s to query users table: %w", postgres, err)
-		}
-		info = createUserInfo(ctx, namespace)
-		// Insert the user into the users table
-		_, err = db.ExecContext(
-			ctx, "INSERT INTO dbaas_controller.users (name, namespace, username, password, dbname) VALUES ($1, $2, $3, $4, $5)",
-			name, namespace, info.Username, info.Password, info.Dbname)
-		if err != nil {
-			return info, fmt.Errorf("failed to insert user into users table: %w", err)
-		}
+	suffixLength := maxDatabaseNameLength - len(prefix) - 1
+	if suffixLength > len(hash) {
+		suffixLength = len(hash)
 	}
-
-	return info, nil
-}
-
-// insertUserInfoIntoPostgreSQL inserts the user into the users table
-// This function is idempotent and can be called multiple times without side effects.
-func (ri *RelationalDatabaseImpl) insertUserInfoIntoPostgreSQL(
-	ctx context.Context,
-	dsn, name, namespace string,
-	info RelationalDatabaseInfo,
-) error {
-	db, err := ri.GetConnection(ctx, dsn, postgres)
-	if err != nil {
-		return fmt.Errorf("set database info failed to open %s database: %w", postgres, err)
-	}
-	// Insert the user into the users table
-	_, err = db.ExecContext(
-		ctx, "INSERT INTO dbaas_controller.users (name, namespace, username, password, dbname) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-		name, namespace, info.Username, info.Password, info.Dbname)
-	if err != nil {
-		return fmt.Errorf("failed to insert user into users table: %w", err)
-	}
-	return nil
-}
-
-// GetDatabaseInfo returns the database name, username, and password for the given name and namespace.
-func (ri *RelationalDatabaseImpl) GetDatabaseInfo(
-	ctx context.Context,
-	dsn, name, namespace, dbType string,
-) (RelationalDatabaseInfo, error) {
-	log.FromContext(ctx).Info("Getting database", "dbType", dbType, "name", name, "namespace", namespace)
-	switch dbType {
-	case mysql:
-		return ri.databaseInfoMySQL(ctx, dsn, name, namespace)
-	case postgres:
-		return ri.databaseInfoPostgreSQL(ctx, dsn, name, namespace)
-	}
-	return RelationalDatabaseInfo{}, fmt.Errorf("get database failed to get %s database: unsupported dbType", dbType)
-}
-
-// SetDatabaseInfo sets the database name, username, and password for the given name and namespace.
-func (ri *RelationalDatabaseImpl) SetDatabaseInfo(
-	ctx context.Context,
-	dsn, name, namespace, dbType string,
-	info RelationalDatabaseInfo,
-) error {
-	log.FromContext(ctx).Info("Setting database", "dbType", dbType, "name", name, "namespace", namespace)
-	switch dbType {
-	case mysql:
-		return ri.insertUserInfoIntoMysql(ctx, dsn, name, namespace, info)
-	case postgres:
-		return ri.insertUserInfoIntoPostgreSQL(ctx, dsn, name, namespace, info)
-	}
-	return nil
+	dbname = fmt.Sprintf("%s_%s", prefix, hash[:suffixLength])
+	return username, dbname
 }

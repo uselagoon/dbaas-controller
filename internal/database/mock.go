@@ -21,27 +21,14 @@ func (mi *RelationalDatabaseMock) Version(ctx context.Context, dsn string, kind 
 	return "5.7.34", nil
 }
 
-func (mi *RelationalDatabaseMock) Initialize(ctx context.Context, dsn string, kind string) error {
+// EnsureDatabase is a no-op in the mock
+func (mi *RelationalDatabaseMock) EnsureDatabase(
+	ctx context.Context, dsn, kind, providerUsername string, info RelationalDatabaseInfo) error {
 	return nil
 }
 
-// CreateDatabase creates a database in the relational database if it does not exist.
-func (mi *RelationalDatabaseMock) CreateDatabase(
-	ctx context.Context, dsn, name, namespace, kind string, username string) (RelationalDatabaseInfo, error) {
-	return RelationalDatabaseInfo{Username: "user", Password: "pass", Dbname: "db"}, nil
-}
-
-func (mi *RelationalDatabaseMock) DropDatabase(ctx context.Context, dsn, name, namespace, kind string) error {
-	return nil
-}
-
-func (mi *RelationalDatabaseMock) GetDatabaseInfo(
-	ctx context.Context, dsn, name, namespace, kind string) (RelationalDatabaseInfo, error) {
-	return RelationalDatabaseInfo{Username: "user", Password: "pass", Dbname: "db"}, nil
-}
-
-func (mi *RelationalDatabaseMock) SetDatabaseInfo(
-	ctx context.Context, dsn, name, namespace, kind string, info RelationalDatabaseInfo) error {
+// DropDatabase is a no-op in the mock
+func (mi *RelationalDatabaseMock) DropDatabase(ctx context.Context, dsn, kind, username, dbname string) error {
 	return nil
 }
 
