@@ -27,6 +27,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -192,7 +193,8 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 		}
 
-		if databaseRequest.Status.ObservedDatabaseConnectionReference != databaseRequest.Spec.DatabaseConnectionReference {
+		if !apiequality.Semantic.DeepEqual(
+			databaseRequest.Status.ObservedDatabaseConnectionReference, databaseRequest.Spec.DatabaseConnectionReference) {
 			logger.Info("Database connection reference changed")
 			// This means that the database provider has changed and we need to test the connection.
 			// We will also update the service and secret BUT we do not create a new database, user or password.
