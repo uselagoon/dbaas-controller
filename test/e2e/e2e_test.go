@@ -255,7 +255,20 @@ var _ = Describe("controller", Ordered, func() {
 				ExpectWithOffset(1, err).NotTo(HaveOccurred())
 				serviceNames := utils.GetNonEmptyLines(string(serviceOutput))
 				ExpectWithOffset(1, serviceNames).Should(HaveLen(2))
-				ExpectWithOffset(1, serviceNames[1]).Should(ContainSubstring(fmt.Sprintf("first-%s-db", name)))
+
+				By("validating that the service is labelled with the short name")
+				cmd = exec.Command(
+					utils.Kubectl(),
+					"get",
+					"service",
+					"-n", "default",
+					"-l", fmt.Sprintf(
+						"app.kubernetes.io/instance=databaserequest-%s-sample,lagoon.sh/service=first-%s-db,lagoon.sh/managed-by=dbaas-controller",
+						name, name),
+				)
+				labelledOutput, err := utils.Run(cmd)
+				ExpectWithOffset(1, err).NotTo(HaveOccurred())
+				ExpectWithOffset(1, utils.GetNonEmptyLines(string(labelledOutput))).Should(HaveLen(2))
 
 				By("validating that the secret is created")
 				cmd = exec.Command(

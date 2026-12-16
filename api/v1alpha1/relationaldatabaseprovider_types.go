@@ -94,6 +94,12 @@ type RelationalDatabaseProviderStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:scope=Cluster
+//+kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.spec.type`
+//+kubebuilder:printcolumn:name="Selector",type=string,JSONPath=`.spec.selector`
+//+kubebuilder:printcolumn:name="Hostname",type=string,JSONPath=`.spec.connections[*].hostname`
+//+kubebuilder:printcolumn:name="Port",type=string,JSONPath=`.spec.connections[*].port`
+//+kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+//+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // RelationalDatabaseProvider is the Schema for the relationaldatabaseprovider API
 type RelationalDatabaseProvider struct {

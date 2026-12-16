@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/uselagoon/dbaas-controller/api/v1alpha1"
@@ -131,8 +132,10 @@ var _ = Describe("MongoDBProvider Controller", func() {
 			// check the conditions
 			err = k8sClient.Get(ctx, typeNamespacedName, mongodbprovider)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(mongodbprovider.Status.Conditions).To(HaveLen(1))
-			Expect(mongodbprovider.Status.Conditions[0].Type).To(Equal("Ready"))
+			Expect(mongodbprovider.Status.Conditions).To(HaveLen(2))
+			for _, conditionType := range []string{"Ready", "ConnectionsHealthy"} {
+				Expect(meta.FindStatusCondition(mongodbprovider.Status.Conditions, conditionType)).NotTo(BeNil())
+			}
 
 		})
 	})

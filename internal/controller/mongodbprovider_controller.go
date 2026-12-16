@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -182,7 +183,7 @@ func (r *MongoDBProviderReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// if not, we should return an error and set the status to 0
 		// Note we could periodically check the status of the database and update the status accordingly...
 		if err := r.MongoDBClient.Ping(ctx, conn.options); err != nil {
-			errors = append(errors, err)
+			errors = append(errors, fmt.Errorf("connection %s (%s): %w", conn.options.Name, conn.options.Hostname, err))
 			dbStatus = append(dbStatus, crdv1alpha1.ConnectionStatus{
 				Name:            conn.options.Name,
 				Hostname:        conn.options.Hostname,
@@ -198,7 +199,7 @@ func (r *MongoDBProviderReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		version, err := r.MongoDBClient.Version(ctx, conn.options)
 		if err != nil {
-			errors = append(errors, err)
+			errors = append(errors, fmt.Errorf("connection %s (%s): %w", conn.options.Name, conn.options.Hostname, err))
 			dbStatus = append(dbStatus, crdv1alpha1.ConnectionStatus{
 				Name:            conn.options.Name,
 				Hostname:        conn.options.Hostname,
@@ -234,6 +235,28 @@ func (r *MongoDBProviderReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	instance.Status.ConnectionStatus = dbStatus
 	instance.Status.ObservedGeneration = instance.Generation
+
+	if len(errors) > 0 {
+		messages := make([]string, 0, len(errors))
+		for _, connErr := range errors {
+			messages = append(messages, connErr.Error())
+		}
+		meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    "ConnectionsHealthy",
+			Status:  metav1.ConditionFalse,
+			Reason:  "ConnectionFailed",
+			Message: strings.Join(messages, "; "),
+		})
+		r.Recorder.Eventf(instance, instance, v1.EventTypeWarning, "ConnectionFailed",
+			"Connection check failed", "%s", strings.Join(messages, "; "))
+	} else {
+		meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    "ConnectionsHealthy",
+			Status:  metav1.ConditionTrue,
+			Reason:  "AllConnectionsAvailable",
+			Message: "All connections are available",
+		})
+	}
 
 	if len(errors) == len(conns) {
 		return r.handleError(ctx, instance, "all-connections-error", fmt.Errorf(

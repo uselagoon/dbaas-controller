@@ -52,7 +52,7 @@ type RelationalDatabaseInterface interface {
 	// Version returns the version of the relational database
 	Version(ctx context.Context, dsn string, dbType string) (string, error)
 
-	// Load of the database measured in MB of data and index size.
+	// Load of the database measured in KB of data and index size.
 	// Higher values indicate more data and indexes.
 	Load(ctx context.Context, dsn string, dbType string) (int, error)
 
@@ -156,7 +156,7 @@ func (ri *RelationalDatabaseImpl) Version(ctx context.Context, dsn string, dbTyp
 	return version, nil
 }
 
-// Load returns the load of the MySQL or PostgreSQL database measured in MB of data and index size.
+// Load returns the load of the MySQL or PostgreSQL database measured in KB of data and index size.
 // Note it doesn't include CPU or memory usage which could be obtained from other sources.
 func (ri *RelationalDatabaseImpl) Load(ctx context.Context, dsn string, dbType string) (int, error) {
 	log.FromContext(ctx).Info("Getting database load", "dbType", dbType)
@@ -168,7 +168,9 @@ func (ri *RelationalDatabaseImpl) Load(ctx context.Context, dsn string, dbType s
 	var totalLoad float64
 	switch dbType {
 	case mysql:
-		err = db.QueryRowContext(ctx, "SELECT data_length + index_length FROM information_schema.tables").Scan(&totalLoad)
+		err = db.QueryRowContext(ctx, `SELECT COALESCE(SUM(data_length + index_length), 0)
+FROM information_schema.tables
+WHERE table_schema NOT IN ('information_schema','mysql','sys','performance_schema')`).Scan(&totalLoad)
 		if err != nil {
 			return 0, fmt.Errorf("load failed to get %s database load: %w", dbType, err)
 		}
@@ -180,9 +182,8 @@ func (ri *RelationalDatabaseImpl) Load(ctx context.Context, dsn string, dbType s
 	default:
 		return 0, fmt.Errorf("load failed to get %s database load: unsupported dbType", dbType)
 	}
-	// convert bytes to MB
-	totalLoadMB := totalLoad / 1024 / 1024
-	return int(totalLoadMB), nil
+	// convert bytes to KB
+	return int(totalLoad / 1024), nil
 }
 
 // EnsureDatabase makes the database, the user and the user's password in the MySQL or PostgreSQL server match info.

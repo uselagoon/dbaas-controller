@@ -20,11 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,9 +38,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -102,6 +107,8 @@ const (
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=crd.lagoon.sh,resources=databaserequests/finalizers,verbs=update
+//+kubebuilder:rbac:groups=crd.lagoon.sh,resources=relationaldatabaseproviders,verbs=get;list;watch
+//+kubebuilder:rbac:groups=crd.lagoon.sh,resources=mongodbproviders,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 
@@ -154,8 +161,16 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if databaseRequest.Spec.Seed != nil {
 		seedInfo, err := r.handleSeed(ctx, databaseRequest)
 		if err != nil {
+			if apierrors.IsNotFound(err) &&
+				time.Since(databaseRequest.CreationTimestamp.Time) < seedSecretWaitTimeout {
+				logger.Info("Seed secret not found yet, waiting", "seed", databaseRequest.Spec.Seed.Name)
+				return ctrl.Result{RequeueAfter: seedSecretWaitInterval}, nil
+			}
 			if errIsInvalidCredentials(err) || errIsDatabaseDoesNotExist(err) {
-				return r.handleError(ctx, databaseRequest, "invalid-seed", err, true)
+				if _, handleErr := r.handleError(ctx, databaseRequest, "invalid-seed", err, true); handleErr != nil {
+					return ctrl.Result{}, handleErr
+				}
+				return ctrl.Result{RequeueAfter: seedRetryInterval}, nil
 			}
 			return r.handleError(ctx, databaseRequest, "handle-seed", err, false)
 		}
@@ -178,7 +193,8 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 		}
 
-		if databaseRequest.Status.ObservedDatabaseConnectionReference != databaseRequest.Spec.DatabaseConnectionReference {
+		if !apiequality.Semantic.DeepEqual(
+			databaseRequest.Status.ObservedDatabaseConnectionReference, databaseRequest.Spec.DatabaseConnectionReference) {
 			logger.Info("Database connection reference changed")
 			// This means that the database provider has changed and we need to test the connection.
 			// We will also update the service and secret BUT we do not create a new database, user or password.
@@ -274,7 +290,7 @@ func (r *DatabaseRequestReconciler) handleError(
 	promDatabaseRequestReconcileErrorCounter.With(
 		promLabels(databaseRequest, promErr)).Inc()
 	promDatabaseRequestReconcileStatus.With(promLabels(databaseRequest, "")).Set(0)
-	r.Recorder.Eventf(databaseRequest, databaseRequest, v1.EventTypeWarning, "ReconcileError", err.Error(), err.Error())
+	r.Recorder.Eventf(databaseRequest, databaseRequest, v1.EventTypeWarning, "ReconcileError", "Reconcile", "%s", err.Error())
 
 	// set status condition to false
 	meta.SetStatusCondition(&databaseRequest.Status.Conditions, metav1.Condition{
@@ -306,6 +322,16 @@ func (r *DatabaseRequestReconciler) handleError(
 	return ctrl.Result{}, err
 
 }
+
+const (
+	// seedSecretWaitInterval is how often to check for a seed secret that does not exist yet
+	seedSecretWaitInterval = 3 * time.Second
+	// seedSecretWaitTimeout is how long after creation a missing seed secret is tolerated
+	seedSecretWaitTimeout = 2 * time.Minute
+)
+
+// seedRetryInterval is how long to wait before retrying a seed that failed validation
+const seedRetryInterval = time.Minute
 
 func errIsInvalidCredentials(err error) bool {
 	return strings.Contains(err.Error(), "invalid credentials")
@@ -365,7 +391,7 @@ func (r *DatabaseRequestReconciler) handleService(
 	// Note at the moment we only have one "primary" connection per database request
 	// Implementing additional users would require to extend the logic here
 	service := &v1.Service{}
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	if err := r.Get(ctx, types.NamespacedName{
 		Name:      serviceName,
 		Namespace: databaseRequest.Namespace,
@@ -377,10 +403,7 @@ func (r *DatabaseRequestReconciler) handleService(
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      serviceName,
 					Namespace: databaseRequest.Namespace,
-					Labels: map[string]string{
-						"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
-						"app.kubernetes.io/instance": databaseRequest.Name,
-					},
+					Labels:    primaryServiceLabels(databaseRequest),
 				},
 				Spec: v1.ServiceSpec{
 					Type:         v1.ServiceTypeExternalName,
@@ -394,18 +417,112 @@ func (r *DatabaseRequestReconciler) handleService(
 			return false, fmt.Errorf("failed to get service %s: %w", serviceName, err)
 		}
 	} else {
-		// update the service if the hostname has changed
-		if service.Spec.ExternalName != dbInfo.hostName {
+		// update the service if the hostname or labels have changed
+		hostnameChanged := service.Spec.ExternalName != dbInfo.hostName
+		labelsChanged := mergeLabels(service, primaryServiceLabels(databaseRequest))
+		if hostnameChanged || labelsChanged {
 			log.FromContext(ctx).Info("Updating service", "service", service.Name, "hostname", dbInfo.hostName)
 			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateService", "Updating service", "Updating service")
 			service.Spec.ExternalName = dbInfo.hostName
 			if err := r.Update(ctx, service); err != nil {
 				return false, fmt.Errorf("failed to update service %s: %w", serviceName, err)
 			}
+			if _, err := r.handleReplicaServices(ctx, dbInfo, databaseRequest); err != nil {
+				return false, err
+			}
 			return true, nil
 		}
 	}
-	return false, nil
+	replicasChanged, err := r.handleReplicaServices(ctx, dbInfo, databaseRequest)
+	if err != nil {
+		return false, err
+	}
+	return replicasChanged, nil
+}
+
+// handleReplicaServices creates or updates one ExternalName service per read replica hostname
+// returns true if any service has been updated
+func (r *DatabaseRequestReconciler) handleReplicaServices(
+	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
+	changed := false
+	for index, replicaHostname := range dbInfo.replicaHostnames {
+		replicaName := replicaServiceNameFor(databaseRequest, index)
+		service := &v1.Service{}
+		if err := r.Get(ctx, types.NamespacedName{
+			Name:      replicaName,
+			Namespace: databaseRequest.Namespace,
+		}, service); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("failed to get service %s: %w", replicaName, err)
+			}
+			log.FromContext(ctx).Info("Creating read replica service", "service", replicaName)
+			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "CreateService", "Creating service", "Creating service")
+			service = &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      replicaName,
+					Namespace: databaseRequest.Namespace,
+					Labels:    replicaServiceLabels(databaseRequest),
+				},
+				Spec: v1.ServiceSpec{
+					Type:         v1.ServiceTypeExternalName,
+					ExternalName: replicaHostname,
+				},
+			}
+			if err := r.Create(ctx, service); err != nil {
+				return false, fmt.Errorf("failed to create service %s: %w", replicaName, err)
+			}
+			continue
+		}
+		labelsChanged := mergeLabels(service, replicaServiceLabels(databaseRequest))
+		if service.Spec.ExternalName != replicaHostname || labelsChanged {
+			log.FromContext(ctx).Info("Updating read replica service", "service", replicaName, "hostname", replicaHostname)
+			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateService", "Updating service", "Updating service")
+			service.Spec.ExternalName = replicaHostname
+			if err := r.Update(ctx, service); err != nil {
+				return false, fmt.Errorf("failed to update service %s: %w", replicaName, err)
+			}
+			changed = true
+		}
+	}
+	pruned, err := r.pruneReplicaServices(ctx, dbInfo, databaseRequest)
+	if err != nil {
+		return false, err
+	}
+	return changed || pruned, nil
+}
+
+// pruneReplicaServices deletes read replica services that no longer match a replica hostname
+// returns true if any service has been deleted
+func (r *DatabaseRequestReconciler) pruneReplicaServices(
+	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
+	wanted := make(map[string]struct{}, len(dbInfo.replicaHostnames))
+	for _, name := range replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames)) {
+		wanted[name] = struct{}{}
+	}
+	existing := &v1.ServiceList{}
+	if err := r.List(ctx, existing,
+		client.InNamespace(databaseRequest.Namespace),
+		client.MatchingLabels{
+			"dbaas.lagoon.sh/readreplica": "true",
+			"app.kubernetes.io/instance":  databaseRequest.Name,
+		},
+	); err != nil {
+		return false, fmt.Errorf("failed to list read replica services: %w", err)
+	}
+	deleted := false
+	for index := range existing.Items {
+		service := &existing.Items[index]
+		if _, ok := wanted[service.Name]; ok {
+			continue
+		}
+		log.FromContext(ctx).Info("Deleting stale read replica service", "service", service.Name)
+		r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "DeleteService", "Deleting service", "Deleting stale read replica service")
+		if err := r.Delete(ctx, service); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("failed to delete service %s: %w", service.Name, err)
+		}
+		deleted = true
+	}
+	return deleted, nil
 }
 
 // handleSecret creates or updates the secret for the database request
@@ -413,7 +530,7 @@ func (r *DatabaseRequestReconciler) handleSecret(
 	ctx context.Context, dbInfo *dbInfo, databaseRequest *crdv1alpha1.DatabaseRequest) (bool, error) {
 	// Note at the moment we only have one "primary" connection per database request
 	// Implementing additional users would require to extend the logic here
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	secret := &v1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{
 		Name:      databaseRequest.Name,
@@ -431,7 +548,7 @@ func (r *DatabaseRequestReconciler) handleSecret(
 						"app.kubernetes.io/instance": databaseRequest.Name,
 					},
 				},
-				Data: dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName),
+				Data: dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames))),
 			}
 			if err := r.Create(ctx, secret); err != nil {
 				return false, fmt.Errorf("failed to create secret %s: %w", databaseRequest.Name, err)
@@ -440,11 +557,11 @@ func (r *DatabaseRequestReconciler) handleSecret(
 			return false, fmt.Errorf("failed to get secret %s: %w", databaseRequest.Name, err)
 		}
 	} else {
-		diff := cmp.Diff(secret.Data, dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName))
+		diff := cmp.Diff(secret.Data, dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames))))
 		if diff != "" {
 			log.FromContext(ctx).Info("Updating secret due to diff")
 			r.Recorder.Eventf(databaseRequest, databaseRequest, "Normal", "UpdateSecret", "Updating secret", "Updating secret")
-			secret.Data = dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName)
+			secret.Data = dbInfo.getSecretData(databaseRequest.Spec.Name, serviceName, replicaServiceNames(databaseRequest, len(dbInfo.replicaHostnames)))
 			if err := r.Update(ctx, secret); err != nil {
 				return false, fmt.Errorf("failed to update secret %s, %w", databaseRequest.Name, err)
 			}
@@ -478,7 +595,7 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 			return r.handleError(ctx, databaseRequest, "invalid-database-type", ErrInvalidDatabaseType, false)
 		}
 	}
-	serviceName := databaseRequest.Spec.Name
+	serviceName := serviceNameFor(databaseRequest)
 	if err := r.Delete(ctx, &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      serviceName,
@@ -487,6 +604,21 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return r.handleError(ctx, databaseRequest, "delete-service", err, false)
+		}
+	}
+	replicaServices := &v1.ServiceList{}
+	if err := r.List(ctx, replicaServices,
+		client.InNamespace(databaseRequest.Namespace),
+		client.MatchingLabels{
+			"dbaas.lagoon.sh/readreplica": "true",
+			"app.kubernetes.io/instance":  databaseRequest.Name,
+		},
+	); err != nil {
+		return r.handleError(ctx, databaseRequest, "delete-replica-services", err, false)
+	}
+	for index := range replicaServices.Items {
+		if err := r.Delete(ctx, &replicaServices.Items[index]); err != nil && !apierrors.IsNotFound(err) {
+			return r.handleError(ctx, databaseRequest, "delete-replica-services", err, false)
 		}
 	}
 	if err := r.Delete(ctx, &v1.Secret{
@@ -599,6 +731,15 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 	r.Recorder = mgr.GetEventRecorder("DatabaseRequestReconciler")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&crdv1alpha1.DatabaseRequest{}).
+		// re-reconcile requests when their provider changes, e.g. new read replica hostnames
+		Watches(
+			&crdv1alpha1.RelationalDatabaseProvider{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider(mysqlType, postgresType)),
+		).
+		Watches(
+			&crdv1alpha1.MongoDBProvider{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForProvider(mongodbType)),
+		).
 		// do only reconcile on spec changes
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
 		// allow running in parallel
@@ -606,6 +747,29 @@ func (r *DatabaseRequestReconciler) SetupWithManager(mgr ctrl.Manager, maxConcur
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}).
 		Complete(r)
+}
+
+// requestsForProvider returns a mapper that enqueues all database requests of the given types
+// that use the changed provider
+func (r *DatabaseRequestReconciler) requestsForProvider(dbTypes ...string) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		requests := &crdv1alpha1.DatabaseRequestList{}
+		if err := r.List(ctx, requests); err != nil {
+			log.FromContext(ctx).Error(err, "failed to list database requests for provider", "provider", obj.GetName())
+			return nil
+		}
+		var result []reconcile.Request
+		for _, request := range requests.Items {
+			ref := request.Spec.DatabaseConnectionReference
+			if ref == nil || ref.DatabaseObjectReference.Name != obj.GetName() || !slices.Contains(dbTypes, request.Spec.Type) {
+				continue
+			}
+			result = append(result, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: request.Name, Namespace: request.Namespace},
+			})
+		}
+		return result
+	}
 }
 
 const (
@@ -618,21 +782,27 @@ const (
 type dbInfo struct {
 	database string
 	hostName string
-	userName string
-	password string
-	port     int
+	// replicaHostnames are the read replica hostnames of the selected connection
+	replicaHostnames []string
+	userName         string
+	password         string
+	port             int
 }
 
 // getSecretData returns the secret data for the database
-func (m *dbInfo) getSecretData(name, serviceName string) map[string][]byte {
+func (m *dbInfo) getSecretData(name, serviceName string, replicaServices []string) map[string][]byte {
 	name = secretKeyPrefix(name)
-	return map[string][]byte{
+	data := map[string][]byte{
 		fmt.Sprintf("%s_USERNAME", strings.ToUpper(name)): []byte(m.userName),
 		fmt.Sprintf("%s_PASSWORD", strings.ToUpper(name)): []byte(m.password),
 		fmt.Sprintf("%s_DATABASE", strings.ToUpper(name)): []byte(m.database),
 		fmt.Sprintf("%s_HOST", strings.ToUpper(name)):     []byte(serviceName),
 		fmt.Sprintf("%s_PORT", strings.ToUpper(name)):     fmt.Appendf(nil, "%d", m.port),
 	}
+	if len(replicaServices) > 0 {
+		data[fmt.Sprintf("%s_READREPLICA_HOSTS", name)] = []byte(strings.Join(replicaServices, ","))
+	}
+	return data
 }
 
 // secretKeyPrefix returns the prefix of the keys in the secret of a database request
@@ -814,6 +984,7 @@ func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 	}
 	conn := rp.conn
 	dbType := databaseRequest.Spec.Type
+	replicaHostnames := rp.connection.ReplicaHostnames
 
 	switch operation {
 	case create:
@@ -890,6 +1061,7 @@ func (r *DatabaseRequestReconciler) relationalDatabaseOperation(
 			}
 		}
 		databaseInfo.fill(creds, conn)
+		databaseInfo.replicaHostnames = replicaHostnames
 		return nil
 	default:
 		return fmt.Errorf("%s db operation %s failed due to invalid operation", dbType, operation)
@@ -1129,4 +1301,74 @@ func (r *DatabaseRequestReconciler) unlock(key string) {
 	if mu, ok := r.Locks.Load(key); ok {
 		mu.(*sync.Mutex).Unlock()
 	} // the not ok case should never happen...
+}
+
+// maxServiceNameLength is the maximum length of a service name (RFC 1035 DNS label).
+const maxServiceNameLength = 63
+
+// buildServiceName joins base and tail, shortening base so the result fits in a DNS label.
+// The tail (index and UID) is always preserved so names stay unique.
+func buildServiceName(base, tail string) string {
+	if maxBase := maxServiceNameLength - len(tail); len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	base = strings.TrimRight(base, "-.")
+	return base + tail
+}
+
+// serviceNameFor returns the service name for a database request, suffixed with
+// the request's UID so that names are unique and stable across reconciles.
+func serviceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest) string {
+	return buildServiceName(databaseRequest.Spec.Name, "-"+string(databaseRequest.UID))
+}
+
+// replicaServiceNameFor returns the service name for the read replica at the given index.
+func replicaServiceNameFor(databaseRequest *crdv1alpha1.DatabaseRequest, index int) string {
+	tail := "-" + string(databaseRequest.UID)
+	if index > 0 {
+		tail = fmt.Sprintf("-%d%s", index, tail)
+	}
+	return buildServiceName("readreplica-"+databaseRequest.Spec.Name, tail)
+}
+
+// replicaServiceNames returns the read replica service names for the given number of replicas.
+func replicaServiceNames(databaseRequest *crdv1alpha1.DatabaseRequest, count int) []string {
+	names := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		names = append(names, replicaServiceNameFor(databaseRequest, index))
+	}
+	return names
+}
+
+// primaryServiceLabels returns the labels expected on the primary service.
+func primaryServiceLabels(databaseRequest *crdv1alpha1.DatabaseRequest) map[string]string {
+	return map[string]string{
+		"dbaas.lagoon.sh/service":    "true", // The label could be used to find services in case the hostname changed.
+		"app.kubernetes.io/instance": databaseRequest.Name,
+		"lagoon.sh/service":          databaseRequest.Spec.Name,
+		"lagoon.sh/managed-by":       "dbaas-controller",
+	}
+}
+
+// replicaServiceLabels returns the labels expected on read replica services.
+func replicaServiceLabels(databaseRequest *crdv1alpha1.DatabaseRequest) map[string]string {
+	labels := primaryServiceLabels(databaseRequest)
+	labels["dbaas.lagoon.sh/readreplica"] = "true"
+	return labels
+}
+
+// mergeLabels sets the expected labels on the service, keeping any other existing labels.
+// returns true if the service labels were changed
+func mergeLabels(service *v1.Service, expected map[string]string) bool {
+	changed := false
+	if service.Labels == nil {
+		service.Labels = make(map[string]string, len(expected))
+	}
+	for key, value := range expected {
+		if service.Labels[key] != value {
+			service.Labels[key] = value
+			changed = true
+		}
+	}
+	return changed
 }
