@@ -37,6 +37,7 @@ import (
 	crdv1alpha1 "github.com/uselagoon/dbaas-controller/api/v1alpha1"
 	"github.com/uselagoon/dbaas-controller/internal/controller"
 	"github.com/uselagoon/dbaas-controller/internal/database"
+	"github.com/uselagoon/dbaas-controller/internal/database/mongodb"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -127,11 +128,13 @@ func main() {
 	}
 
 	relDBClient := database.New()
+	mongoDBClient := mongodb.NewMongoDBImpl()
 
 	if err = (&controller.DatabaseRequestReconciler{
 		Client:                   mgr.GetClient(),
 		Scheme:                   mgr.GetScheme(),
 		RelationalDatabaseClient: relDBClient,
+		MongoDBClient:            mongoDBClient,
 	}).SetupWithManager(mgr, maxConcurrentReconciles); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DatabaseRequest")
 		os.Exit(1)
@@ -145,8 +148,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err = (&controller.MongoDBProviderReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		MongoDBClient: mongoDBClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "MongoDBProvider")
 		os.Exit(1)

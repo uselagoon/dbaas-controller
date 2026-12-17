@@ -9,7 +9,7 @@ import (
 // MongoDBMock is a mock implementation of the MongoDB interface
 type MongoDBMock struct{}
 
-// Make sure MongoDBImpl implements MongoDBInterface
+// Make sure MongoDBMock implements MongoDBInterface
 var _ MongoDBInterface = (*MongoDBMock)(nil)
 
 // GetClient returns a connected MongoDB client from the cache or creates a new one
@@ -17,27 +17,19 @@ func (m *MongoDBMock) GetClient(ctx context.Context, mop MongoDBClientOptions) (
 	return nil, nil
 }
 
-// GetUser retrieves a user based on name and namespace
-func (m *MongoDBMock) GetUser(
-	ctx context.Context,
-	mop MongoDBClientOptions,
-	name, namespace string,
-) (MongoDBInfo, error) {
-	return MongoDBInfo{Username: "mock-user", Password: "mock-pw", Dbname: "mock-db"}, nil
-}
-
-// DropUserAndDatabase drops a user and database in MongoDB
-func (m *MongoDBMock) DropUserAndDatabase(ctx context.Context, mop MongoDBClientOptions, name, namespace string) error {
+// EnsureDatabase is a no-op in the mock
+func (m *MongoDBMock) EnsureDatabase(ctx context.Context, mop MongoDBClientOptions, info MongoDBInfo) error {
 	return nil
 }
 
-// CreateUserAndDatabase creates a new user and database in MongoDB
-func (m *MongoDBMock) CreateUserAndDatabase(
-	ctx context.Context,
-	mop MongoDBClientOptions,
-	name, namespace string,
-) (MongoDBInfo, error) {
-	return MongoDBInfo{Username: "mock-user", Password: "mock-pw", Dbname: "mock-db"}, nil
+// DropDatabase is a no-op in the mock
+func (m *MongoDBMock) DropDatabase(ctx context.Context, mop MongoDBClientOptions, username, dbname string) error {
+	return nil
+}
+
+// Load returns a fixed load in the mock
+func (m *MongoDBMock) Load(ctx context.Context, mop MongoDBClientOptions) (int, error) {
+	return 10, nil
 }
 
 // Version returns the version of the MongoDB server

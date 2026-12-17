@@ -1,0 +1,12 @@
+apiVersion: crd.lagoon.sh/v1alpha1
+kind: DatabaseRequest
+metadata:
+  name: mongodb-broken-seed-databaserequest-sample
+spec:
+  name: first-mongodb-broken-seed-db
+  seed:
+    name: mongodb-broken-seed-secret
+    namespace: default
+  selector: development
+  type: mongodb
+  dropDatabaseOnDelete: true
