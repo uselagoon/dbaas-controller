@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"math/rand"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -15,33 +14,36 @@ import (
 )
 
 const (
-	// limits based on
-	// - https://docs.mongodb.com/manual/reference/limits/
-	// - https://docs.aws.amazon.com/documentdb/latest/developerguide/limits.html#limits-naming_constraints
-	// maxUsernameLength mongodb username must use valid characters and be at most 16 characters long
-	maxUsernameLength = 16
-	// maxPasswordLength mongodb password must use valid characters and be at most 24 characters long
-	maxPasswordLength = 24
-	// maxDatabaseNameLength mongoDB database name must use valid characters and be at most 63 characters long
-	maxDatabaseNameLength = 63
+	// authenticationFailedCode is the MongoDB server error code for failed authentication
+	authenticationFailedCode = 18
+	// namespaceExistsCode is the MongoDB server error code for creating a collection that already exists
+	namespaceExistsCode = 48
+	// initCollection is the collection created to make a new database exist, as MongoDB creates databases lazily
+	initCollection = "init"
 )
+
+// systemDatabases are the databases MongoDB manages itself, they do not count towards the load
+var systemDatabases = []string{"admin", "local", "config"}
 
 // MongoDBInterface interface defines the operations that can be performed on a MongoDB client
 type MongoDBInterface interface {
 	// GetClient returns a connected MongoDB client from the cache or creates a new one
 	GetClient(ctx context.Context, mop MongoDBClientOptions) (*mongo.Client, error)
-	// GetUser retrieves a user based on name and namespace
-	GetUser(ctx context.Context, mop MongoDBClientOptions, name, namespace string) (MongoDBInfo, error)
-	// DropUserAndDatabase removes a user's database, their document in the users collection,
-	// and their MongoDB authenticated user account.
-	DropUserAndDatabase(ctx context.Context, mop MongoDBClientOptions, name, namespace string) error
-	// CreateUserAndDatabase creates or updates a user in the dbaas_controller.users collection and
-	// ensures a user database with authentication is created.
-	CreateUserAndDatabase(ctx context.Context, mop MongoDBClientOptions, name, namespace string) (MongoDBInfo, error)
 	// Version retrieves the version of the MongoDB server.
 	Version(ctx context.Context, mop MongoDBClientOptions) (string, error)
 	// Ping checks if the MongoDB server is reachable
 	Ping(ctx context.Context, mop MongoDBClientOptions) error
+	// Load of the server measured in KB of data and index size of all non system databases.
+	// Higher values indicate more data and indexes.
+	Load(ctx context.Context, mop MongoDBClientOptions) (int, error)
+	// EnsureDatabase makes the database, user and password on the server match info.
+	// It creates the database and user if they do not exist, resets the password of an existing user
+	// and grants the user read and write permissions on the database.
+	// This function is idempotent and can be called multiple times without side effects.
+	EnsureDatabase(ctx context.Context, mop MongoDBClientOptions, info MongoDBInfo) error
+	// DropDatabase drops the database and the user on the server if they exist.
+	// This function is idempotent and can be called multiple times without side effects.
+	DropDatabase(ctx context.Context, mop MongoDBClientOptions, username, dbname string) error
 }
 
 // MongoDBInfo contains the username, password, and database name of a MongoDB user
@@ -113,166 +115,85 @@ func (mi *MongoDBImpl) GetClient(ctx context.Context, mop MongoDBClientOptions) 
 	return client, nil
 }
 
-// GetUser retrieves a user based on name and namespace
-func (mi *MongoDBImpl) GetUser(ctx context.Context, mop MongoDBClientOptions, name, namespace string) (MongoDBInfo, error) {
+// Load returns the load of the MongoDB server measured in KB of data and index size of all non system databases.
+func (mi *MongoDBImpl) Load(ctx context.Context, mop MongoDBClientOptions) (int, error) {
+	log.FromContext(ctx).Info("Getting database load", "dbType", "mongodb")
 	client, err := mi.GetClient(ctx, mop)
 	if err != nil {
-		return MongoDBInfo{}, fmt.Errorf("failed to get MongoDB User: %w", err)
+		return 0, fmt.Errorf("load failed to get MongoDB client: %w", err)
 	}
-	collection := client.Database("dbaas_controller").Collection("users")
-	var result MongoDBInfo
-
-	filter := bson.M{"name": name, "namespace": namespace}
-	if err = collection.FindOne(ctx, filter).Decode(&result); err != nil {
-		if err == mongo.ErrNoDocuments {
-			return MongoDBInfo{}, fmt.Errorf("user %s in namespace %s does not exist, %w", name, namespace, err)
-		}
-		return MongoDBInfo{}, fmt.Errorf("failed to retrieve user: %w", err)
+	result, err := client.ListDatabases(ctx, bson.M{"name": bson.M{"$nin": systemDatabases}})
+	if err != nil {
+		return 0, fmt.Errorf("load failed to list MongoDB databases: %w", err)
 	}
-
-	return result, nil
+	return int(result.TotalSize / 1024), nil
 }
 
-func createMongoDBUserInfo(namespace string) MongoDBInfo {
-	username := generateRandomString(maxUsernameLength)
-	password := generateRandomString(maxPasswordLength)
-	dbname := fmt.Sprintf("%s_%s", namespace, generateRandomString(maxDatabaseNameLength-len(namespace)-1))
-
-	return MongoDBInfo{
-		Username: username,
-		Password: password,
-		Dbname:   dbname,
-	}
-}
-
-// DropUserAndDatabase removes a user's database, their document in the users collection,
-// and their MongoDB authenticated user account.
-func (mi *MongoDBImpl) DropUserAndDatabase(ctx context.Context, mop MongoDBClientOptions, name, namespace string) error {
-	// Retrieve user information to get the database name and username
-	log.FromContext(ctx).Info("Drop user and database", "name", name, "namespace", namespace)
+// EnsureDatabase makes the database, the user and the user's password in the MongoDB server match info.
+// The database and the user are created if they do not exist, the password of an existing user is always reset to
+// info.Password and the user is granted read and write permissions on the database.
+// This function is idempotent and can be called multiple times without side effects.
+func (mi *MongoDBImpl) EnsureDatabase(ctx context.Context, mop MongoDBClientOptions, info MongoDBInfo) error {
+	log.FromContext(ctx).Info("Ensuring database", "dbType", "mongodb", "database", info.Dbname, "username", info.Username)
 	client, err := mi.GetClient(ctx, mop)
 	if err != nil {
-		return fmt.Errorf("failed to drop user and database: %w", err)
+		return fmt.Errorf("ensure database failed to get MongoDB client: %w", err)
 	}
-	userInfo, err := mi.GetUser(ctx, mop, name, namespace)
-	if err != nil {
-		// check if the error is mongo.ErrNoDocuments
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			// if the user does not exist then return nil
-			log.FromContext(ctx).Info("User does not exist", "name", name, "namespace", namespace)
-			return nil
+
+	// MongoDB creates databases lazily, creating a collection makes the database exist
+	if err := client.Database(info.Dbname).CreateCollection(ctx, initCollection); err != nil {
+		var commandErr mongo.CommandError
+		if !errors.As(err, &commandErr) || !commandErr.HasErrorCode(namespaceExistsCode) {
+			return fmt.Errorf("ensure database failed to create database %s: %w", info.Dbname, err)
 		}
-		return fmt.Errorf("failed to retrieve user info: %w", err)
 	}
 
-	// Drop the user's specific database
-	userDB := client.Database(userInfo.Dbname)
-	if err := userDB.Drop(ctx); err != nil {
-		return fmt.Errorf("failed to drop user database %s: %w", userInfo.Dbname, err)
-	}
-
-	// Drop the MongoDB authenticated user
-	adminDB := client.Database("admin")
-	command := bson.D{{Key: "dropUser", Value: userInfo.Username}}
-	if err := adminDB.RunCommand(ctx, command).Err(); err != nil {
-		return fmt.Errorf("failed to drop MongoDB user %s: %w", userInfo.Username, err)
-	}
-
-	// Remove the user document from the dbaas_controller.users collection
-	collection := client.Database("dbaas_controller").Collection("users")
-	filter := bson.M{"name": name, "namespace": namespace}
-	result, err := collection.DeleteOne(ctx, filter)
+	roles := []bson.M{{"role": "readWrite", "db": info.Dbname}}
+	userExists, err := mi.mongoUserExists(ctx, client, info.Username)
 	if err != nil {
-		return fmt.Errorf("failed to delete user document: %w", err)
+		return fmt.Errorf("ensure database failed to check if user exists: %w", err)
 	}
-	if result.DeletedCount == 0 {
-		return fmt.Errorf("no user document found with name %s in namespace %s", name, namespace)
+	var command bson.D
+	if userExists {
+		command = bson.D{
+			{Key: "updateUser", Value: info.Username},
+			{Key: "pwd", Value: info.Password},
+			{Key: "roles", Value: roles},
+		}
+	} else {
+		command = bson.D{
+			{Key: "createUser", Value: info.Username},
+			{Key: "pwd", Value: info.Password},
+			{Key: "roles", Value: roles},
+		}
 	}
-
+	if err := client.Database("admin").RunCommand(ctx, command).Err(); err != nil {
+		return fmt.Errorf("ensure database failed to create or update MongoDB user %s: %w", info.Username, err)
+	}
 	return nil
 }
 
-// CreateUserAndDatabase creates or updates a user in the dbaas_controller.users collection
-// and ensures a user database with authentication is created.
-// This function is idempotent.
-func (mi *MongoDBImpl) CreateUserAndDatabase(
-	ctx context.Context,
-	mop MongoDBClientOptions,
-	name, namespace string,
-) (MongoDBInfo, error) {
-	log.FromContext(ctx).Info("Create user and database", "name", name, "namespace", namespace)
+// DropDatabase drops the database and the user in the MongoDB server if they exist.
+func (mi *MongoDBImpl) DropDatabase(ctx context.Context, mop MongoDBClientOptions, username, dbname string) error {
+	log.FromContext(ctx).Info("Dropping database", "dbType", "mongodb", "database", dbname, "username", username)
 	client, err := mi.GetClient(ctx, mop)
 	if err != nil {
-		return MongoDBInfo{}, fmt.Errorf("failed to create user and database: %w", err)
+		return fmt.Errorf("drop database failed to get MongoDB client: %w", err)
 	}
-	// First try to get the user info to see if the user already exists
-	userInfo, err := mi.GetUser(ctx, mop, name, namespace)
+	if err := client.Database(dbname).Drop(ctx); err != nil {
+		return fmt.Errorf("drop database failed to drop database %s: %w", dbname, err)
+	}
+	userExists, err := mi.mongoUserExists(ctx, client, username)
 	if err != nil {
-		// check if it is mongo.ErrNoDocuments
-		if !errors.Is(err, mongo.ErrNoDocuments) {
-			return MongoDBInfo{}, fmt.Errorf("failed to get user info: %w", err)
-		} else {
-			log.FromContext(ctx).Info("User does not exist", "name", name, "namespace", namespace)
-			userInfo = createMongoDBUserInfo(namespace)
-		}
-	}
-
-	collection := client.Database("dbaas_controller").Collection("users")
-
-	// Ensure the user's specific database exists by inserting a dummy document
-	userDB := client.Database(userInfo.Dbname)
-	_, err = userDB.Collection("init").InsertOne(ctx, bson.M{"init": "true"})
-	if err != nil {
-		return MongoDBInfo{}, fmt.Errorf("failed to ensure database exists: %w", err)
-	}
-
-	// Create or update the user document in the dbaas_controller.users collection
-	filter := bson.M{"name": name, "namespace": namespace}
-	update := bson.M{"$setOnInsert": userInfo}
-	opts := options.FindOneAndUpdate().SetUpsert(true)
-	err = collection.FindOneAndUpdate(ctx, filter, update, opts).Decode(&userInfo)
-	if err != nil && err != mongo.ErrNoDocuments {
-		return MongoDBInfo{}, fmt.Errorf("failed to create or update user document: %w", err)
-	}
-
-	// Attempt to create the MongoDB user for authentication
-	userExists, err := mi.mongoUserExists(ctx, client, userInfo.Username)
-	if err != nil {
-		return MongoDBInfo{}, fmt.Errorf("failed to check if user exists: %w", err)
+		return fmt.Errorf("drop database failed to check if user exists: %w", err)
 	}
 	if userExists {
-		log.FromContext(ctx).Info("User already exists", "user", userInfo.Username)
-		return userInfo, nil
+		command := bson.D{{Key: "dropUser", Value: username}}
+		if err := client.Database("admin").RunCommand(ctx, command).Err(); err != nil {
+			return fmt.Errorf("drop database failed to drop MongoDB user %s: %w", username, err)
+		}
 	}
-
-	adminDB := client.Database("admin")
-	command := bson.D{
-		{Key: "createUser", Value: userInfo.Username},
-		{Key: "pwd", Value: userInfo.Password},
-		{Key: "roles", Value: []bson.M{{"role": "readWrite", "db": userInfo.Dbname}}},
-	}
-	err = adminDB.RunCommand(ctx, command).Err()
-	if err != nil {
-		return MongoDBInfo{}, fmt.Errorf("failed to create MongoDB user: %w", err)
-	}
-
-	return userInfo, nil
-}
-
-// CreateMongoDBInfo creates MongoDBInfo with random credentials
-func CreateMongoDBInfo(namespace string) MongoDBInfo {
-	info := MongoDBInfo{
-		Username: generateRandomString(maxUsernameLength),
-		Password: generateRandomString(maxPasswordLength),
-	}
-
-	dbnamePrefix := namespace
-	if len(dbnamePrefix) > 50 {
-		dbnamePrefix = dbnamePrefix[:50]
-	}
-
-	info.Dbname = fmt.Sprintf("%s_%s", dbnamePrefix, generateRandomString(maxDatabaseNameLength-len(dbnamePrefix)-1))
-	return info
+	return nil
 }
 
 // Version retrieves the version of the MongoDB server.
@@ -301,7 +222,14 @@ func (mi *MongoDBImpl) Ping(ctx context.Context, mop MongoDBClientOptions) error
 	if err != nil {
 		return fmt.Errorf("failed to ping MongoDB server: %w", err)
 	}
-	return client.Ping(ctx, nil)
+	if err := client.Ping(ctx, nil); err != nil {
+		var commandErr mongo.CommandError
+		if errors.As(err, &commandErr) && commandErr.HasErrorCode(authenticationFailedCode) {
+			return fmt.Errorf("failed to ping MongoDB server due to invalid credentials: %w", err)
+		}
+		return fmt.Errorf("failed to ping MongoDB server: %w", err)
+	}
+	return nil
 }
 
 // mongoUserExists checks if a user exists in the MongoDB admin database
@@ -328,14 +256,4 @@ func (mi *MongoDBImpl) mongoUserExists(
 	}
 
 	return true, nil
-}
-
-// Helper function to generate random strings
-func generateRandomString(length int) string {
-	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	result := make([]byte, length)
-	for i := range result {
-		result[i] = chars[rand.Intn(len(chars))]
-	}
-	return string(result)
 }

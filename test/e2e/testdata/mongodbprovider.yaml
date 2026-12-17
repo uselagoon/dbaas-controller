@@ -1,0 +1,16 @@
+apiVersion: crd.lagoon.sh/v1alpha1
+kind: MongoDBProvider
+metadata:
+  name: mongodbprovider-e2e
+spec:
+  selector: development
+  connections:
+    - name: primary-e2e-mongodb-connection
+      hostname: mongo-service.mongo
+      passwordSecretRef:
+        name: mongo-secret
+        namespace: mongo
+      port: 27017
+      username: root
+      auth:
+        mechanism: SCRAM-SHA-256

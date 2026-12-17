@@ -48,6 +48,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	crdv1alpha1 "github.com/uselagoon/dbaas-controller/api/v1alpha1"
 	"github.com/uselagoon/dbaas-controller/internal/database"
+	"github.com/uselagoon/dbaas-controller/internal/database/mongodb"
 )
 
 const databaseRequestFinalizer = "databaserequest.crd.lagoon.sh/finalizer"
@@ -91,6 +92,7 @@ type DatabaseRequestReconciler struct {
 	Scheme                   *runtime.Scheme
 	Recorder                 events.EventRecorder
 	RelationalDatabaseClient database.RelationalDatabaseInterface
+	MongoDBClient            mongodb.MongoDBInterface
 	Locks                    sync.Map
 }
 
@@ -218,7 +220,14 @@ func (r *DatabaseRequestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 			}
 		case mongodbType:
-			logger.Info("Get mongodb database info")
+			if dbInfo == nil {
+				logger.Info("Get mongodb database info")
+				var err error
+				dbInfo, err = r.mongoDBInfo(ctx, databaseRequest)
+				if err != nil {
+					return r.handleError(ctx, databaseRequest, "get-mongodb-database-info", err, false)
+				}
+			}
 		default:
 			logger.Error(ErrInvalidDatabaseType, "Unsupported database type", "type", databaseRequest.Spec.Type)
 		}
@@ -350,16 +359,22 @@ func (r *DatabaseRequestReconciler) handleSeed(
 ) (*seedDatabaseInfo, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("Get seed database info")
-	seedInfo, err := r.relationalDatabaseInfoFromSeed(
-		ctx,
-		databaseRequest.Spec.Seed,
-		databaseRequest.Spec.Type,
-		databaseRequest.Spec.Selector,
-	)
+	var seedInfo *seedDatabaseInfo
+	var err error
+	if databaseRequest.Spec.Type == mongodbType {
+		seedInfo, err = r.mongoDBInfoFromSeed(ctx, databaseRequest.Spec.Seed, databaseRequest.Spec.Selector)
+	} else {
+		seedInfo, err = r.relationalDatabaseInfoFromSeed(
+			ctx,
+			databaseRequest.Spec.Seed,
+			databaseRequest.Spec.Type,
+			databaseRequest.Spec.Selector,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
-	logger.Info("Found seed connection", "connectionName", seedInfo.conn.name)
+	logger.Info("Found seed connection", "connectionName", seedInfo.connectionName)
 
 	databaseRequest.Status.DatabaseInfo = &crdv1alpha1.DatabaseInfo{
 		Username:     seedInfo.dbInfo.userName,
@@ -589,6 +604,15 @@ func (r *DatabaseRequestReconciler) deleteDatabase(
 		case mongodbType:
 			// handle mongodb deletion
 			logger.Info("Dropping MongoDB database")
+			if databaseRequest.Status.DatabaseInfo != nil {
+				if databaseRequest.Spec.DatabaseConnectionReference == nil {
+					return r.handleError(ctx, databaseRequest, "mongodb-drop",
+						errors.New("mongodb drop failed due to connection reference is missing"), false)
+				}
+				if err := r.mongoDBOperation(ctx, drop, databaseRequest, nil); err != nil {
+					return r.handleError(ctx, databaseRequest, "mongodb-drop", err, false)
+				}
+			}
 		default:
 			// this should never happen, but just in case
 			logger.Error(ErrInvalidDatabaseType, "Unsupported database type", "type", databaseRequest.Spec.Type)
@@ -676,13 +700,16 @@ func (r *DatabaseRequestReconciler) createDatabase(
 		return created, nil
 	case mongodbType:
 		logger.Info("Creating MongoDB database")
+		created := &dbInfo{}
+		if err := r.mongoDBOperation(ctx, create, databaseRequest, created); err != nil {
+			return nil, fmt.Errorf("mongodb db creation failed: %w", err)
+		}
+		return created, nil
 	default:
 		// this should never happen, but just in case
 		logger.Error(ErrInvalidDatabaseType, "Unsupported database type", "type", databaseRequest.Spec.Type)
 		return nil, fmt.Errorf("failed to create database: %w", ErrInvalidDatabaseType)
 	}
-
-	return nil, nil
 }
 
 // seedDatabase returns the database information from the seed secret
@@ -1080,7 +1107,7 @@ func (m *dbInfo) fill(creds database.RelationalDatabaseInfo, conn reldbConn) {
 // seedDatabaseInfo is a struct to hold the seed database information
 type seedDatabaseInfo struct {
 	dbInfo              *dbInfo
-	conn                *reldbConn
+	connectionName      string
 	databaseProviderRef *crdv1alpha1.DatabaseConnectionReference
 }
 
@@ -1160,7 +1187,7 @@ func (r *DatabaseRequestReconciler) relationalDatabaseInfoFromSeed(
 		port:     connection.Port,
 	}
 
-	return &seedDatabaseInfo{dbInfo: dbInfo, conn: conn, databaseProviderRef: databaseProviderRef}, nil
+	return &seedDatabaseInfo{dbInfo: dbInfo, connectionName: conn.name, databaseProviderRef: databaseProviderRef}, nil
 }
 
 // findRelationalDatabaseProvider finds the relational database provider with the same selector and the lower load
